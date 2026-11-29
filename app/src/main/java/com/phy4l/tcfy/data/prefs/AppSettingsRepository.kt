@@ -40,11 +40,12 @@ data class AppSettings(
     val asrThreads: Int = 4,
     val translationDirection: TranslationDirection = TranslationDirection.AUTO_BILINGUAL,
     val enablePinyinTermCorrection: Boolean = true,
+    val enableFluencyCleanup: Boolean = true,
     val useDomesticMirror: Boolean = true,
     val customMirrorBase: String = "",
     val largeSubtitleFont: Boolean = false,
     val pinAcousticPresetBar: Boolean = false,
-    val enableAutoLiveGlossary: Boolean = false,
+    val enableAutoLiveGlossary: Boolean = true,
     val llmConfig: LlmApiConfig = LlmApiConfig()
 )
 
@@ -69,6 +70,7 @@ class AppSettingsRepository(private val context: Context) {
         val ASR_THREADS = intPreferencesKey("asr_threads")
         val TRANS_DIRECTION = stringPreferencesKey("trans_direction")
         val ENABLE_PINYIN_FIX = booleanPreferencesKey("enable_pinyin_fix")
+        val ENABLE_FLUENCY_CLEANUP = booleanPreferencesKey("enable_fluency_cleanup")
         val USE_DOMESTIC_MIRROR = booleanPreferencesKey("use_domestic_mirror")
         val CUSTOM_MIRROR = stringPreferencesKey("custom_mirror")
         val LARGE_FONT = booleanPreferencesKey("large_font")
@@ -120,11 +122,12 @@ class AppSettingsRepository(private val context: Context) {
                 runCatching { TranslationDirection.valueOf(it) }.getOrNull()
             } ?: TranslationDirection.AUTO_BILINGUAL,
             enablePinyinTermCorrection = prefs[Keys.ENABLE_PINYIN_FIX] ?: true,
+            enableFluencyCleanup = prefs[Keys.ENABLE_FLUENCY_CLEANUP] ?: true,
             useDomesticMirror = prefs[Keys.USE_DOMESTIC_MIRROR] ?: true,
             customMirrorBase = prefs[Keys.CUSTOM_MIRROR] ?: "",
             largeSubtitleFont = prefs[Keys.LARGE_FONT] ?: false,
             pinAcousticPresetBar = prefs[Keys.PIN_ACOUSTIC_BAR] ?: false,
-            enableAutoLiveGlossary = prefs[Keys.AUTO_LIVE_GLOSSARY] ?: false,
+            enableAutoLiveGlossary = prefs[Keys.AUTO_LIVE_GLOSSARY] ?: true,
             llmConfig = LlmApiConfig(
                 providerName = prefs[Keys.LLM_PROVIDER] ?: "DeepSeek",
                 baseUrl = prefs[Keys.LLM_BASE_URL] ?: "https://api.deepseek.com/v1",
@@ -187,6 +190,10 @@ class AppSettingsRepository(private val context: Context) {
 
     suspend fun updatePinyinFix(enabled: Boolean) {
         context.tcfyDataStore.edit { it[Keys.ENABLE_PINYIN_FIX] = enabled }
+    }
+
+    suspend fun updateFluencyCleanup(enabled: Boolean) {
+        context.tcfyDataStore.edit { it[Keys.ENABLE_FLUENCY_CLEANUP] = enabled }
     }
 
     suspend fun updateMirrorSettings(useDomestic: Boolean, customBase: String) {

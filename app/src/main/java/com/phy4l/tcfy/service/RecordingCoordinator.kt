@@ -24,6 +24,7 @@ import com.phy4l.tcfy.audio.FarFieldDspPipeline
 import com.phy4l.tcfy.audio.LiveAcousticAutoTuner
 import com.phy4l.tcfy.audio.SpeechChunkOverlapBuffer
 import com.phy4l.tcfy.audio.SpeechEnhancer
+import com.phy4l.tcfy.audio.SpeechFluencyCleaner
 import com.phy4l.tcfy.data.db.GlossaryEntryEntity
 import com.phy4l.tcfy.data.db.GlossaryPackEntity
 import com.phy4l.tcfy.data.db.LectureSessionEntity
@@ -817,8 +818,13 @@ class RecordingCoordinator(
                         )
                     ) return@forEachIndexed
                     lastAcceptedText = dedupedText
+                    val fluentText = if (settings.enableFluencyCleanup) {
+                        SpeechFluencyCleaner.clean(dedupedText)
+                    } else {
+                        dedupedText
+                    }
 
-                    val correction = corrector.correct(dedupedText)
+                    val correction = corrector.correct(fluentText)
                     val offlineTrans = translationRouter.translateLive(
                         sourceText = correction.correctedText,
                         direction = settings.translationDirection,
@@ -885,11 +891,17 @@ class RecordingCoordinator(
 
         _state.update { it.copy(lastInferenceMs = asrRes.inferenceTimeMs) }
 
+        val fluentText = if (settingsSnapshot.enableFluencyCleanup) {
+            SpeechFluencyCleaner.clean(dedupedText)
+        } else {
+            dedupedText
+        }
+
         val corrector = OfflineTermCorrector(
             terms = activeTerms,
             enablePinyinFuzzy = settingsSnapshot.enablePinyinTermCorrection
         )
-        val correction = corrector.correct(dedupedText)
+        val correction = corrector.correct(fluentText)
 
         val transOutcome = translationRouter.translateLive(
             sourceText = correction.correctedText,

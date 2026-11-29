@@ -523,6 +523,10 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepo.updatePinyinFix(enabled) }
     }
 
+    fun updateFluencyCleanup(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.updateFluencyCleanup(enabled) }
+    }
+
     fun updateLargeFont(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.updateLargeFont(enabled) }
     }

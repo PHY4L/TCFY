@@ -380,6 +380,25 @@ fun SettingsScreen(viewModel: TcfyViewModel) {
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("离线口吃重复与卡壳清理", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "自动去除「均一 均一」「我自己，我自己」及半截重说，严格保护「液液分离」等专业叠词",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.enableFluencyCleanup,
+                    onCheckedChange = { viewModel.updateFluencyCleanup(it) }
+                )
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
             Text("语音识别语种偏好", style = MaterialTheme.typography.labelLarge)
             FlowRow(
