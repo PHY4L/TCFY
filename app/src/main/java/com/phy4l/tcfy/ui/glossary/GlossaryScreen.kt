@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Share
@@ -29,11 +30,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.phy4l.tcfy.ai.GlossaryClassificationSuggestion
 import com.phy4l.tcfy.data.db.GlossaryEntryEntity
 import com.phy4l.tcfy.data.db.GlossaryPackEntity
 import com.phy4l.tcfy.ui.TcfyViewModel
@@ -158,7 +162,11 @@ fun GlossaryScreen(viewModel: TcfyViewModel) {
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "点击查看 / 编辑词条",
+                                text = if (pack.name.startsWith("AI现场")) {
+                                    "AI 自动建库 · 点进可智能归类或编辑词条"
+                                } else {
+                                    "点击查看 / 编辑 / 归类词条"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -226,9 +234,14 @@ private fun PackTermsDetailView(
     onBack: () -> Unit
 ) {
     val entries by viewModel.observeEntriesForPack(pack.id).collectAsState(initial = emptyList())
+    val allPacks by viewModel.glossaryPacks.collectAsState()
+    val otherPacks = remember(allPacks, pack.id) { allPacks.filter { it.id != pack.id } }
+
     var editingEntry by remember { mutableStateOf<GlossaryEntryEntity?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showDeletePackDialog by remember { mutableStateOf(false) }
+    var isClassifying by remember { mutableStateOf(false) }
+    var classifySuggestion by remember { mutableStateOf<GlossaryClassificationSuggestion?>(null) }
 
     Column(
         modifier = Modifier
@@ -265,13 +278,33 @@ private fun PackTermsDetailView(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        Button(
-            onClick = { showAddDialog = true },
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Icon(Icons.Default.Add, contentDescription = null)
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("添加专业术语")
+            Button(
+                onClick = { showAddDialog = true },
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("添加术语", maxLines = 1, softWrap = false)
+            }
+            OutlinedButton(
+                onClick = {
+                    isClassifying = true
+                    viewModel.suggestGlossaryPackClassification(pack) { suggestion ->
+                        isClassifying = false
+                        classifySuggestion = suggestion
+                    }
+                },
+                enabled = !isClassifying && entries.isNotEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(if (isClassifying) "分析中..." else "智能归类", maxLines = 1, softWrap = false)
+            }
         }
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -396,6 +429,142 @@ private fun PackTermsDetailView(
                     showAddDialog = false
                     editingEntry = null
                 }) { Text("取消") }
+            }
+        )
+    }
+
+    classifySuggestion?.let { suggestion ->
+        val canMergeExisting = otherPacks.isNotEmpty()
+        var mergeToExisting by remember(suggestion) {
+            mutableStateOf(canMergeExisting && suggestion.recommendedExistingPackId != null)
+        }
+        var selectedTargetId by remember(suggestion, otherPacks) {
+            mutableStateOf(suggestion.recommendedExistingPackId ?: otherPacks.firstOrNull()?.id)
+        }
+        var customNewName by remember(suggestion) { mutableStateOf(suggestion.suggestedNewPackName) }
+        var customNewDesc by remember(suggestion) { mutableStateOf(suggestion.suggestedNewDescription) }
+        var deleteSourceAfter by remember(pack.name) { mutableStateOf(pack.name.startsWith("AI现场")) }
+
+        AlertDialog(
+            onDismissRequest = { classifySuggestion = null },
+            title = { Text("确认术语库智能归类") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = suggestion.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    if (canMergeExisting) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { mergeToExisting = true },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = mergeToExisting, onClick = { mergeToExisting = true })
+                            Text("归类并合并到已有词库（自动去重）", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (mergeToExisting) {
+                            otherPacks.forEach { target ->
+                                val isAiPick = target.id == suggestion.recommendedExistingPackId
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 24.dp)
+                                        .clickable { selectedTargetId = target.id },
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(
+                                        selected = selectedTargetId == target.id,
+                                        onClick = { selectedTargetId = target.id }
+                                    )
+                                    Text(
+                                        text = if (isAiPick) "${target.name}（推荐）" else target.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (isAiPick) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { mergeToExisting = false },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = !mergeToExisting, onClick = { mergeToExisting = false })
+                        Text("另存为用户指定名称的新词库", style = MaterialTheme.typography.bodyMedium)
+                    }
+
+                    if (!mergeToExisting) {
+                        OutlinedTextField(
+                            value = customNewName,
+                            onValueChange = { customNewName = it },
+                            label = { Text("新词库名称") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = customNewDesc,
+                            onValueChange = { customNewDesc = it },
+                            label = { Text("词库说明（可选）") },
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { deleteSourceAfter = !deleteSourceAfter },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = deleteSourceAfter,
+                            onCheckedChange = { deleteSourceAfter = it }
+                        )
+                        Text(
+                            text = "归类完成后删除原临时词库「${pack.name}」",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        classifySuggestion = null
+                        if (mergeToExisting && selectedTargetId != null) {
+                            viewModel.mergeGlossaryPackIntoExisting(
+                                sourcePack = pack,
+                                targetPackId = selectedTargetId!!,
+                                deleteSourceAfter = deleteSourceAfter,
+                                onDone = { if (deleteSourceAfter) onBack() }
+                            )
+                        } else {
+                            viewModel.saveGlossaryPackAsNew(
+                                sourcePack = pack,
+                                newName = customNewName,
+                                newDescription = customNewDesc,
+                                deleteSourceAfter = deleteSourceAfter,
+                                onDone = { if (deleteSourceAfter) onBack() }
+                            )
+                        }
+                    },
+                    enabled = if (mergeToExisting) selectedTargetId != null else customNewName.isNotBlank()
+                ) {
+                    Text(if (mergeToExisting) "确认归类合并" else "确认另存新词库")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { classifySuggestion = null }) { Text("取消") }
             }
         )
     }

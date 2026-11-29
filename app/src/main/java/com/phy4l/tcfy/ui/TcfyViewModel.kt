@@ -8,6 +8,9 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.phy4l.tcfy.TcfyApplication
+import com.phy4l.tcfy.ai.GlossaryClassificationSuggestion
+import com.phy4l.tcfy.ai.GlossaryPackClassifier
+import com.phy4l.tcfy.ai.GlossaryPackSummary
 import com.phy4l.tcfy.ai.RefinementProgress
 import com.phy4l.tcfy.asr.AsrLanguageMode
 import com.phy4l.tcfy.asr.MirrorProbeResult
@@ -62,6 +65,7 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
     private val modelManager = app.modelManager
     private val coordinator = app.recordingCoordinator
     private val refiner = app.refinerAndSummarizer
+    private val glossaryPackClassifier = app.glossaryPackClassifier
     private val llmClient = app.llmClient
 
     val recordingState: StateFlow<RecordingUiState> = coordinator.state
@@ -415,6 +419,107 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             db.glossaryDao().deletePack(pack)
             postToast("已删除术语库：${pack.name}")
+        }
+    }
+
+    fun suggestGlossaryPackClassification(
+        pack: GlossaryPackEntity,
+        onResult: (GlossaryClassificationSuggestion) -> Unit
+    ) {
+        viewModelScope.launch {
+            val suggestion = withContext(Dispatchers.IO) {
+                val sourceTerms = db.glossaryDao().getEntriesByPack(pack.id).map { it.toDomain() }
+                val allPacks = db.glossaryDao().getAllPacksOnce().filter { it.id != pack.id }
+                val summaries = allPacks.map { other ->
+                    val samples = db.glossaryDao().getEntriesByPack(other.id)
+                        .take(15)
+                        .map { it.canonicalTerm }
+                    GlossaryPackSummary(
+                        id = other.id,
+                        name = other.name,
+                        description = other.description,
+                        sampleTerms = samples
+                    )
+                }
+                glossaryPackClassifier.suggestClassification(
+                    sourcePackName = pack.name,
+                    sourceDescription = pack.description,
+                    sourceTerms = sourceTerms,
+                    existingTargetPacks = summaries,
+                    llmConfig = settings.value.llmConfig
+                )
+            }
+            onResult(suggestion)
+        }
+    }
+
+    fun mergeGlossaryPackIntoExisting(
+        sourcePack: GlossaryPackEntity,
+        targetPackId: Long,
+        deleteSourceAfter: Boolean,
+        onDone: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val (targetName, insertedCount, updatedCount) = withContext(Dispatchers.IO) {
+                val targetPack = db.glossaryDao().getAllPacksOnce().firstOrNull { it.id == targetPackId }
+                    ?: return@withContext Triple("", 0, 0)
+                val existingTerms = db.glossaryDao().getEntriesByPack(targetPackId).map { it.toDomain() }
+                val incomingTerms = db.glossaryDao().getEntriesByPack(sourcePack.id).map { it.toDomain() }
+                val plan = GlossaryPackClassifier.planDeduplicatedMerge(existingTerms, incomingTerms)
+
+                plan.updatedExistingTerms.forEach { term ->
+                    db.glossaryDao().insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+                }
+                if (plan.newTermsToInsert.isNotEmpty()) {
+                    db.glossaryDao().insertEntries(
+                        plan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
+                    )
+                }
+                if (deleteSourceAfter) {
+                    db.glossaryDao().deletePack(sourcePack)
+                }
+                Triple(targetPack.name, plan.newTermsToInsert.size, plan.updatedExistingTerms.size)
+            }
+            if (targetName.isNotEmpty()) {
+                postToast("已归类至「$targetName」：新增 $insertedCount 词，补充别名 $updatedCount 词")
+                onDone()
+            } else {
+                postToast("目标术语库不存在")
+            }
+        }
+    }
+
+    fun saveGlossaryPackAsNew(
+        sourcePack: GlossaryPackEntity,
+        newName: String,
+        newDescription: String,
+        deleteSourceAfter: Boolean,
+        onDone: () -> Unit = {}
+    ) {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return
+        viewModelScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                val sourceTerms = db.glossaryDao().getEntriesByPack(sourcePack.id).map { it.toDomain() }
+                val newPackId = db.glossaryDao().insertPack(
+                    GlossaryPackEntity(
+                        name = cleanName,
+                        description = newDescription.trim(),
+                        isActive = true
+                    )
+                )
+                if (sourceTerms.isNotEmpty()) {
+                    db.glossaryDao().insertEntries(
+                        sourceTerms.map { GlossaryEntryEntity.fromDomain(newPackId, it.copy(id = 0L)) }
+                    )
+                }
+                if (deleteSourceAfter) {
+                    db.glossaryDao().deletePack(sourcePack)
+                }
+                sourceTerms.size
+            }
+            postToast("已另存为新术语库「$cleanName」（$count 词）")
+            onDone()
         }
     }
 
