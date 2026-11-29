@@ -63,17 +63,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phy4l.tcfy.data.db.TranscriptSegmentEntity
 import com.phy4l.tcfy.data.export.SessionExporter
+import com.phy4l.tcfy.glossary.TermCorrectionSpan
 import com.phy4l.tcfy.ui.DetailTaskState
 import com.phy4l.tcfy.ui.TcfyViewModel
 import com.phy4l.tcfy.ui.record.SegmentQuickFixDialog
+import com.phy4l.tcfy.ui.record.TranscriptHighlightHelper
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
 import java.io.File
+
+private val detailSpanJson = Json { ignoreUnknownKeys = true }
 
 @Composable
 fun SessionDetailScreen(
@@ -534,16 +542,62 @@ private fun DetailSegmentCard(
                     }
                 }
             }
+            val spans = remember(segment.correctionSpansJson) {
+                runCatching { detailSpanJson.decodeFromString<List<TermCorrectionSpan>>(segment.correctionSpansJson) }
+                    .getOrDefault(emptyList())
+            }
+            val highlightColor = MaterialTheme.colorScheme.primary
+            val annotatedSource = remember(segment.displaySourceText, segment.isRefined, spans, highlightColor) {
+                buildAnnotatedString {
+                    val txt = segment.displaySourceText
+                    append(txt)
+                    val ranges = TranscriptHighlightHelper.findSourceHighlightRanges(
+                        sourceText = txt,
+                        spans = spans,
+                        useExactOffsets = !segment.isRefined
+                    )
+                    for (r in ranges) {
+                        addStyle(
+                            style = SpanStyle(
+                                color = highlightColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start = r.first,
+                            end = r.last + 1
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = segment.displaySourceText,
+                text = annotatedSource,
                 style = MaterialTheme.typography.bodyLarge,
                 lineHeight = 24.sp
             )
             if (segment.displayTranslation.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val annotatedTranslation = remember(segment.displayTranslation, spans, highlightColor) {
+                    buildAnnotatedString {
+                        val tr = segment.displayTranslation
+                        append(tr)
+                        val trRanges = TranscriptHighlightHelper.findTranslationHighlightRanges(tr, spans)
+                        for (r in trRanges) {
+                            addStyle(
+                                style = SpanStyle(
+                                    color = highlightColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start = r.first,
+                                end = r.last + 1
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = segment.displayTranslation,
+                    text = annotatedTranslation,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

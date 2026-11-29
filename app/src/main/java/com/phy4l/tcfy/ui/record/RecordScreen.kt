@@ -764,26 +764,25 @@ private fun LiveSegmentCard(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            val annotatedSource = remember(segment.displaySourceText, spans, highlightColor) {
+            val annotatedSource = remember(segment.displaySourceText, segment.isRefined, spans, highlightColor) {
                 buildAnnotatedString {
                     val txt = segment.displaySourceText
                     append(txt)
-                    if (!segment.isRefined) {
-                        for (s in spans) {
-                            val start = s.startIndex.coerceIn(0, txt.length)
-                            val end = s.endIndex.coerceIn(start, txt.length)
-                            if (end > start) {
-                                addStyle(
-                                    style = SpanStyle(
-                                        color = highlightColor,
-                                        fontWeight = FontWeight.SemiBold,
-                                        textDecoration = TextDecoration.Underline
-                                    ),
-                                    start = start,
-                                    end = end
-                                )
-                            }
-                        }
+                    val ranges = TranscriptHighlightHelper.findSourceHighlightRanges(
+                        sourceText = txt,
+                        spans = spans,
+                        useExactOffsets = !segment.isRefined
+                    )
+                    for (r in ranges) {
+                        addStyle(
+                            style = SpanStyle(
+                                color = highlightColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start = r.first,
+                            end = r.last + 1
+                        )
                     }
                 }
             }
@@ -797,8 +796,26 @@ private fun LiveSegmentCard(
 
             if (segment.displayTranslation.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val annotatedTranslation = remember(segment.displayTranslation, spans, highlightColor) {
+                    buildAnnotatedString {
+                        val tr = segment.displayTranslation
+                        append(tr)
+                        val trRanges = TranscriptHighlightHelper.findTranslationHighlightRanges(tr, spans)
+                        for (r in trRanges) {
+                            addStyle(
+                                style = SpanStyle(
+                                    color = highlightColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start = r.first,
+                                end = r.last + 1
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = segment.displayTranslation,
+                    text = annotatedTranslation,
                     fontSize = if (largeFont) 16.sp else 14.sp,
                     lineHeight = if (largeFont) 23.sp else 20.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
