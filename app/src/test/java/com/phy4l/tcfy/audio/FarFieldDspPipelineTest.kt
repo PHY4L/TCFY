@@ -148,18 +148,32 @@ class FarFieldDspPipelineTest {
             override fun enhance(samples: FloatArray, sampleRate: Int): FloatArray =
                 FloatArray(samples.size) { samples[it] * 0.5f }
         }
-        val dsp = FarFieldDspPipeline(
+        // STANDARD denoise blends at full 0.68 wetMix: dry(0.32 * 0.4) + wet(0.68 * 0.2) = 0.264
+        val standardDsp = FarFieldDspPipeline(
             sampleRate = 16000,
             initialConfig = FarFieldDspConfig(
                 enableHighPass = false,
                 enableAgc = false,
-                denoiseLevel = DenoiseLevel.LIGHT // wetMix = 0.48f
+                denoiseLevel = DenoiseLevel.STANDARD
             ),
             speechEnhancer = fakeEnhancer
         )
         val input = FloatArray(160) { 0.4f }
-        val output = dsp.processFloat(input)
-        // dry(0.52 * 0.4) + wet(0.48 * 0.2) = 0.208 + 0.096 = 0.304
-        assertTrue("Expected ~0.304 blended sample, got ${output[0]}", abs(output[0] - 0.304f) < 0.01f)
+        val stdOut = standardDsp.processFloat(input)
+        assertTrue("Expected ~0.264 blended sample, got ${stdOut[0]}", abs(stdOut[0] - 0.264f) < 0.01f)
+
+        // LIGHT denoise in a quiet high-SNR room attenuates wetMix (0.32 * 0.65 = 0.208) to preserve nasals/plosives
+        val lightDsp = FarFieldDspPipeline(
+            sampleRate = 16000,
+            initialConfig = FarFieldDspConfig(
+                enableHighPass = false,
+                enableAgc = false,
+                denoiseLevel = DenoiseLevel.LIGHT
+            ),
+            speechEnhancer = fakeEnhancer
+        )
+        val lightOut = lightDsp.processFloat(input)
+        // dry(0.792 * 0.4) + wet(0.208 * 0.2) = 0.3168 + 0.0416 = 0.3584
+        assertTrue("Expected high-SNR LIGHT output ~0.358 (preserving dry voice), got ${lightOut[0]}", abs(lightOut[0] - 0.3584f) < 0.01f)
     }
 }

@@ -215,6 +215,20 @@ fun SessionDetailScreen(
                             viewModel.exportAndShareSession(sessionId, "srt")
                         }
                     )
+                    DropdownMenuItem(
+                        text = { Text("导出原始录音 (.wav)") },
+                        onClick = {
+                            showExportMenu = false
+                            viewModel.exportAndShareSession(sessionId, "wav")
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出调试诊断报告（含参数与原文对比）") },
+                        onClick = {
+                            showExportMenu = false
+                            viewModel.exportAndShareSession(sessionId, "diag")
+                        }
+                    )
                 }
             }
         }

@@ -344,17 +344,36 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
     fun exportAndShareSession(sessionId: Long, format: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val session = db.lectureDao().getSession(sessionId) ?: return@launch
+            if (format == "wav") {
+                val wavFile = File(session.audioFilePath)
+                if (!wavFile.exists()) {
+                    postToast("找不到原始录音文件")
+                    return@launch
+                }
+                shareFile(wavFile, "audio/wav", "分享原始课堂录音 (WAV)")
+                return@launch
+            }
             val segs = db.lectureDao().getSegments(sessionId)
             val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
             val safeName = session.title.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(40)
             val (ext, mime, content) = when (format) {
                 "srt" -> Triple("srt", "text/plain", SessionExporter.toSrt(segs))
                 "txt" -> Triple("txt", "text/plain", SessionExporter.toPlainText(session, segs))
+                "diag" -> Triple(
+                    "txt",
+                    "text/plain",
+                    SessionExporter.toDiagnosticReport(
+                        session = session,
+                        segments = segs,
+                        settings = settings.value
+                    )
+                )
                 else -> Triple("md", "text/markdown", SessionExporter.toMarkdown(session, segs))
             }
-            val file = File(exportsDir, "${safeName}_${session.id}.$ext")
+            val suffix = if (format == "diag") "_diag" else ""
+            val file = File(exportsDir, "${safeName}_${session.id}${suffix}.$ext")
             file.writeText(content, Charsets.UTF_8)
-            shareFile(file, mime, "分享课堂记录 (${ext.uppercase()})")
+            shareFile(file, mime, if (format == "diag") "分享声学与识别诊断报告" else "分享课堂记录 (${ext.uppercase()})")
         }
     }
 

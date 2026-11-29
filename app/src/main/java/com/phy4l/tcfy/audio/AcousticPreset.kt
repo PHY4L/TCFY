@@ -31,8 +31,8 @@ enum class AudioSourceMode(val displayName: String, val description: String) {
 @Serializable
 enum class DenoiseLevel(val displayName: String, val wetMix: Float) {
     OFF("关闭", 0.0f),
-    LIGHT("轻度 (保辅音)", 0.48f),
-    STANDARD("标准降噪", 0.72f)
+    LIGHT("轻度 (保鼻音/辅音)", 0.32f),
+    STANDARD("标准降噪", 0.68f)
 }
 
 @Serializable

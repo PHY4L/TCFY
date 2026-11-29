@@ -225,10 +225,14 @@ class FarFieldDspPipeline(
 
             val denoised = runCatching { enhancer.enhance(enhancerInput, sampleRate) }.getOrNull()
             if (denoised != null && denoised.size == out.size) {
-                // Soften wet mix slightly on ultra-quiet or fast-speech frames to preserve fragile consonants
+                // Soften wet mix on ultra-quiet, fast-speech, or already high-SNR LIGHT frames so
+                // neural denoising never smears plosives (/b/, /d/, /g/) or front/back nasals (-n/-ng).
+                val instantSnrDb = (preEnhancerDbfs - noiseFloorDbfsState).coerceAtLeast(0f)
                 val effectiveWetMix = when {
                     preEnhancerDbfs < -52f -> configuredWetMix * 0.55f
-                    cfg.fastSpeechMode -> min(configuredWetMix, 0.42f)
+                    cfg.denoiseLevel == DenoiseLevel.LIGHT && instantSnrDb >= 14f && noiseFloorDbfsState <= -52f ->
+                        configuredWetMix * 0.65f
+                    cfg.fastSpeechMode -> min(configuredWetMix, 0.30f)
                     else -> configuredWetMix
                 }
                 val dryMix = 1f - effectiveWetMix
