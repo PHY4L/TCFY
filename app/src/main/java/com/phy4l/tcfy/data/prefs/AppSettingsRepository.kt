@@ -18,6 +18,8 @@ import com.phy4l.tcfy.audio.FarFieldDspConfig
 import com.phy4l.tcfy.data.db.TranslationDirection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.tcfyDataStore: DataStore<Preferences> by preferencesDataStore(name = "tcfy_settings")
 
@@ -46,10 +48,13 @@ data class AppSettings(
     val largeSubtitleFont: Boolean = false,
     val pinAcousticPresetBar: Boolean = false,
     val enableAutoLiveGlossary: Boolean = true,
+    val sessionAsrModels: Map<Long, String> = emptyMap(),
     val llmConfig: LlmApiConfig = LlmApiConfig()
 )
 
 class AppSettingsRepository(private val context: Context) {
+
+    private val json = Json { ignoreUnknownKeys = true }
 
     private object Keys {
         val ACOUSTIC_PRESET = stringPreferencesKey("acoustic_preset")
@@ -66,6 +71,7 @@ class AppSettingsRepository(private val context: Context) {
         val FAST_SPEECH_MODE = booleanPreferencesKey("fast_speech_mode")
 
         val ACTIVE_ASR_MODEL_ID = stringPreferencesKey("active_asr_model_id")
+        val SESSION_ASR_MODELS_JSON = stringPreferencesKey("session_asr_models_json")
         val ASR_LANGUAGE = stringPreferencesKey("asr_language")
         val ASR_THREADS = intPreferencesKey("asr_threads")
         val TRANS_DIRECTION = stringPreferencesKey("trans_direction")
@@ -110,6 +116,14 @@ class AppSettingsRepository(private val context: Context) {
             fastSpeechMode = prefs[Keys.FAST_SPEECH_MODE] ?: defaultDsp.fastSpeechMode
         )
 
+        val sessionModels = prefs[Keys.SESSION_ASR_MODELS_JSON]?.let { raw ->
+            runCatching {
+                json.decodeFromString<Map<String, String>>(raw)
+                    .mapNotNull { (k, v) -> k.toLongOrNull()?.let { it to v } }
+                    .toMap()
+            }.getOrDefault(emptyMap())
+        } ?: emptyMap()
+
         AppSettings(
             dspConfig = dsp,
             acousticPresetName = basePreset.name,
@@ -128,6 +142,7 @@ class AppSettingsRepository(private val context: Context) {
             largeSubtitleFont = prefs[Keys.LARGE_FONT] ?: false,
             pinAcousticPresetBar = prefs[Keys.PIN_ACOUSTIC_BAR] ?: false,
             enableAutoLiveGlossary = prefs[Keys.AUTO_LIVE_GLOSSARY] ?: true,
+            sessionAsrModels = sessionModels,
             llmConfig = LlmApiConfig(
                 providerName = prefs[Keys.LLM_PROVIDER] ?: "DeepSeek",
                 baseUrl = prefs[Keys.LLM_BASE_URL] ?: "https://api.deepseek.com/v1",
@@ -174,6 +189,19 @@ class AppSettingsRepository(private val context: Context) {
 
     suspend fun updateActiveAsrModelId(modelId: String) {
         context.tcfyDataStore.edit { it[Keys.ACTIVE_ASR_MODEL_ID] = modelId }
+    }
+
+    suspend fun recordSessionAsrModel(sessionId: Long, modelId: String) {
+        context.tcfyDataStore.edit { prefs ->
+            val current = prefs[Keys.SESSION_ASR_MODELS_JSON]?.let { raw ->
+                runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+            } ?: emptyMap()
+            val updated = LinkedHashMap<String, String>()
+            // Keep latest 200 session entries so DataStore stays compact
+            current.entries.toList().takeLast(199).forEach { (k, v) -> updated[k] = v }
+            updated[sessionId.toString()] = modelId
+            prefs[Keys.SESSION_ASR_MODELS_JSON] = json.encodeToString(updated)
+        }
     }
 
     suspend fun updateAsrLanguage(mode: AsrLanguageMode) {

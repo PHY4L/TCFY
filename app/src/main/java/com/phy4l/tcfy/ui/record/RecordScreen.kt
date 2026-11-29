@@ -289,20 +289,21 @@ fun RecordScreen(
                         },
                         label = { Text("调参", fontSize = 11.sp, maxLines = 1) }
                     )
-                } else if (showAcousticChips) {
-                    TextButton(
-                        onClick = {
-                            val nextPinned = !settings.pinAcousticPresetBar
-                            viewModel.updatePinAcousticBar(nextPinned)
-                            if (!nextPinned) acousticBarExpanded = false
+                } else {
+                    FilterChip(
+                        selected = settings.enableAutoLiveGlossary,
+                        onClick = { viewModel.updateAutoLiveGlossary(!settings.enableAutoLiveGlossary) },
+                        leadingIcon = {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = if (settings.pinAcousticPresetBar) "已常驻 · 改为选后收起" else "常驻显示",
-                            fontSize = 11.sp
-                        )
-                    }
+                        label = {
+                            Text(
+                                text = if (settings.enableAutoLiveGlossary) "开讲AI词库:开" else "开讲AI词库:关",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                    )
                 }
             }
         }
@@ -329,24 +330,22 @@ fun RecordScreen(
                         )
                     }
                 }
-                if (recState.isRecording) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = {
+                            val nextPinned = !settings.pinAcousticPresetBar
+                            viewModel.updatePinAcousticBar(nextPinned)
+                            if (!nextPinned) acousticBarExpanded = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                     ) {
-                        TextButton(
-                            onClick = {
-                                val nextPinned = !settings.pinAcousticPresetBar
-                                viewModel.updatePinAcousticBar(nextPinned)
-                                if (!nextPinned) acousticBarExpanded = false
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                text = if (settings.pinAcousticPresetBar) "已常驻 · 改为选后收起" else "常驻显示此栏",
-                                fontSize = 11.sp
-                            )
-                        }
+                        Text(
+                            text = if (settings.pinAcousticPresetBar) "已常驻 · 改为选后收起" else "常驻显示此栏",
+                            fontSize = 11.sp
+                        )
                     }
                 }
             }

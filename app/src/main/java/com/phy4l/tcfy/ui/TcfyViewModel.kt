@@ -317,11 +317,22 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun retranscribeOffline(sessionId: Long) {
+    fun getInstalledAsrModels(): List<ModelDescriptor> =
+        com.phy4l.tcfy.asr.ModelCatalog.ASR_MODELS.filter { modelManager.isInstalled(it) }
+
+    fun retranscribeOffline(
+        sessionId: Long,
+        modelId: String? = null,
+        languageMode: AsrLanguageMode? = null
+    ) {
         if (_detailTaskStates.value[sessionId]?.isBusy == true) return
         viewModelScope.launch {
             updateTaskState(sessionId, DetailTaskState(isBusy = true, progress = 0.05f, statusText = "启动离线重转写..."))
-            val res = coordinator.retranscribeSessionOffline(sessionId) { pct, msg ->
+            val res = coordinator.retranscribeSessionOffline(
+                sessionId = sessionId,
+                overrideModelId = modelId,
+                overrideLanguageMode = languageMode
+            ) { pct, msg ->
                 updateTaskState(sessionId, DetailTaskState(isBusy = true, progress = pct, statusText = msg))
             }
             res.fold(
@@ -356,6 +367,7 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
             val segs = db.lectureDao().getSegments(sessionId)
             val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
             val safeName = session.title.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(40)
+            val curSettings = settings.value
             val (ext, mime, content) = when (format) {
                 "srt" -> Triple("srt", "text/plain", SessionExporter.toSrt(segs))
                 "txt" -> Triple("txt", "text/plain", SessionExporter.toPlainText(session, segs))
@@ -365,7 +377,8 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
                     SessionExporter.toDiagnosticReport(
                         session = session,
                         segments = segs,
-                        settings = settings.value
+                        settings = curSettings,
+                        recordedModelId = curSettings.sessionAsrModels[sessionId].orEmpty()
                     )
                 )
                 else -> Triple("md", "text/markdown", SessionExporter.toMarkdown(session, segs))

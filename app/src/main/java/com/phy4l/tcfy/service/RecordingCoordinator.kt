@@ -4,6 +4,7 @@ import android.content.Context
 import com.phy4l.tcfy.ai.LiveGlossaryBuildResult
 import com.phy4l.tcfy.ai.LiveGlossaryBuilder
 import com.phy4l.tcfy.ai.TranslationRouter
+import com.phy4l.tcfy.asr.AsrLanguageMode
 import com.phy4l.tcfy.asr.ModelCatalog
 import com.phy4l.tcfy.asr.ModelManager
 import com.phy4l.tcfy.asr.OfflineAsrEngine
@@ -375,6 +376,9 @@ class RecordingCoordinator(
                     glossarySnapshotName = glossaryNames
                 )
             )
+            if (activeAsrModel != null) {
+                runCatching { settingsRepo.recordSessionAsrModel(sessionId, activeAsrModel.id) }
+            }
 
             val loadedAsr = asrEngine
             val loadedVad = vadEngine
@@ -720,10 +724,12 @@ class RecordingCoordinator(
      */
     suspend fun retranscribeSessionOffline(
         sessionId: Long,
+        overrideModelId: String? = null,
+        overrideLanguageMode: AsrLanguageMode? = null,
         onProgress: (Float, String) -> Unit
     ): Result<Int> = withContext(Dispatchers.Default) {
         if (!modelManager.isCoreAsrReady()) {
-            return@withContext Result.failure(IllegalStateException("请先在「模型与设置」下载 SenseVoice 与 Silero VAD 离线模型"))
+            return@withContext Result.failure(IllegalStateException("请先在「模型设置」下载至少一个离线语音识别模型"))
         }
 
         runCatching {
@@ -734,14 +740,21 @@ class RecordingCoordinator(
 
             val settings = settingsRepo.settingsFlow.first()
             val activeTerms = database.glossaryDao().getActiveEntries().map { it.toDomain() }
+            val preferredModelId = overrideModelId
+                ?: settings.sessionAsrModels[sessionId]
+                ?: settings.activeAsrModelId
+            val effectiveLanguageMode = overrideLanguageMode ?: settings.asrLanguageMode
 
             onProgress(0.05f, "正在读取原始课堂音频...")
             val (sampleRate, rawSamples) = CrashSafeWavWriter.readWavAsFloat(wavFile)
             require(sampleRate == 16000) { "仅支持 16kHz 音频重转写 (当前 ${sampleRate}Hz)" }
 
             onProgress(0.12f, "正在加载离线语音模型...")
-            val activeAsrModel = modelManager.resolveActiveAsrModel(settings.activeAsrModelId)
+            val activeAsrModel = modelManager.resolveActiveAsrModel(preferredModelId)
                 ?: throw IllegalStateException("请先在「模型设置」下载至少一个离线语音识别模型")
+
+            // Remember the chosen model as this session's default for future re-transcriptions
+            runCatching { settingsRepo.recordSessionAsrModel(sessionId, activeAsrModel.id) }
 
             val gtcrn = if (settings.dspConfig.denoiseLevel != DenoiseLevel.OFF &&
                 modelManager.isInstalled(ModelCatalog.GTCRN_DENOISER)
@@ -759,13 +772,13 @@ class RecordingCoordinator(
             val asr = SherpaOfflineAsrFactory.create(
                 descriptor = activeAsrModel,
                 modelDir = modelManager.getModelDir(activeAsrModel),
-                languageMode = settings.asrLanguageMode,
+                languageMode = effectiveLanguageMode,
                 numThreads = settings.asrThreads
             )
 
             try {
                 // Step 1: DSP + VAD segmentation
-                onProgress(0.20f, "正在进行远场增强与智能分句...")
+                onProgress(0.20f, "正在使用「${activeAsrModel.displayName.substringBefore(" (")}」远场增强与分句...")
                 val chunks = mutableListOf<VadSpeechChunk>()
                 val step = 512
                 var pos = 0
@@ -802,7 +815,7 @@ class RecordingCoordinator(
                     if (!SherpaSenseVoiceEngine.isMeaningfulSpeech(
                             asrRes.text,
                             asrRes.detectedLanguage,
-                            settings.asrLanguageMode
+                            effectiveLanguageMode
                         )
                     ) return@forEachIndexed
 
@@ -814,7 +827,7 @@ class RecordingCoordinator(
                     if (!SherpaSenseVoiceEngine.isMeaningfulSpeech(
                             dedupedText,
                             asrRes.detectedLanguage,
-                            settings.asrLanguageMode
+                            effectiveLanguageMode
                         )
                     ) return@forEachIndexed
                     lastAcceptedText = dedupedText
