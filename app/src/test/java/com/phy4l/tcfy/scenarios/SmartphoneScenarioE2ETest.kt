@@ -1,14 +1,19 @@
 package com.phy4l.tcfy.scenarios
 
 import com.phy4l.tcfy.ai.LectureRefinerAndSummarizer
+import com.phy4l.tcfy.ai.LiveGlossaryBuilder
 import com.phy4l.tcfy.ai.OpenAiCompatibleClient
 import com.phy4l.tcfy.ai.RefinedSegmentItem
 import com.phy4l.tcfy.ai.TranslationRouter
 import com.phy4l.tcfy.asr.AsrLanguageMode
+import com.phy4l.tcfy.asr.ModelCatalog
 import com.phy4l.tcfy.asr.SherpaSenseVoiceEngine
 import com.phy4l.tcfy.audio.AcousticPreset
+import com.phy4l.tcfy.audio.AudioChunkPreprocessor
 import com.phy4l.tcfy.audio.CrashSafeWavWriter
+import com.phy4l.tcfy.audio.DiagnosedAcousticScene
 import com.phy4l.tcfy.audio.FarFieldDspPipeline
+import com.phy4l.tcfy.audio.LiveAcousticAutoTuner
 import com.phy4l.tcfy.data.db.LectureSessionEntity
 import com.phy4l.tcfy.data.db.SegmentSyncStatus
 import com.phy4l.tcfy.data.db.TranscriptSegmentEntity
@@ -627,6 +632,142 @@ class SmartphoneScenarioE2ETest {
         assertEquals(1, parsedBom.size)
         assertEquals("Promoter", parsedBom[0].canonicalTerm)
         assertEquals(listOf("启动只", "起动子"), parsedBom[0].aliases)
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: Ultra-soft speaker (<-50dBFS) -> LiveAcousticAutoTuner hot-tune
+    //             -> AudioChunkPreprocessor -> Live AI Glossary -> instant correction
+    //             -> Bundled VAD/GTCRN & single-language ASR catalog sanity.
+    // -------------------------------------------------------------------------
+    @Test
+    fun scenario5_softVoiceAutoTune_liveAiGlossary_andMultiModelCatalog() = runTest {
+        val sampleRate = 16000
+        val dsp = FarFieldDspPipeline(sampleRate, AcousticPreset.AUTO.config)
+        val tuner = LiveAcousticAutoTuner()
+
+        // 1. Feed 60 frames (~1.2s simulated telemetry) of ultra-soft <-50 dBFS speaker
+        for (f in 0 until 60) {
+            val frame = FloatArray(320) { i ->
+                val n = f * 320 + i
+                0.0020f * sin(2.0 * PI * 850.0 * n / sampleRate).toFloat() // ~ -57 dBFS
+            }
+            dsp.processFloat(frame)
+            tuner.recordFrame(
+                inputDbfs = dsp.lastInputDbfs,
+                noiseFloorDbfs = dsp.lastNoiseFloorDbfs,
+                clipRatio = dsp.lastClipRatio,
+                isSpeech = true
+            )
+        }
+
+        // 2. Auto-tuner diagnoses ULTRA_SOFT_FAR_FIELD and recommends high gain + low VAD
+        val decision = tuner.evaluateAndTune(AcousticPreset.AUTO.config, minFrames = 40)
+        assertTrue(decision != null)
+        assertEquals(DiagnosedAcousticScene.ULTRA_SOFT_FAR_FIELD, decision!!.scene)
+        dsp.updateConfig(decision.recommendedConfig)
+
+        // 3. Re-process quiet voice chunk + normalize for ASR -> lifted into clear ASR loudness
+        val quietChunk = FloatArray(16000) { i -> 0.0020f * sin(2.0 * PI * 900.0 * i / sampleRate).toFloat() }
+        val prepared = AudioChunkPreprocessor.prepareForAsr(quietChunk, sampleRate)
+        val coreOutDb = FarFieldDspPipeline.computeRmsDbfs(prepared.copyOfRange(1920, 1920 + 16000))
+        assertTrue("Prepared chunk for ASR should be > -30 dBFS (was $coreOutDb)", coreOutDb > -30f)
+
+        // 4. Live AI Glossary analyzes opening transcript and feeds OfflineTermCorrector immediately
+        val server = MockWebServer()
+        server.start()
+        try {
+            val glossaryJson = """{"topic":"固体物理·能带论","discipline":"物理学","terms":[{"canonical_term":"Brillouin Zone","translation":"布里渊区","aliases":["布里渊曲","布力渊区"],"notes":"倒格空间原胞"}]}"""
+            server.enqueue(chatOkResponse(glossaryJson))
+
+            val builder = LiveGlossaryBuilder(OpenAiCompatibleClient())
+            val openingSegments = listOf(
+                TranscriptSegmentEntity(
+                    sessionId = 9L,
+                    indexInSession = 0,
+                    startMs = 0L,
+                    endMs = 15_000L,
+                    rawText = "这节课我们讨论晶体周期势场下的布洛赫定理以及倒格空间中的布里渊曲边界条件。",
+                    correctedText = "这节课我们讨论晶体周期势场下的布洛赫定理以及倒格空间中的布里渊曲边界条件。"
+                )
+            )
+            val builtRes = builder.buildFromTranscript(
+                segments = openingSegments,
+                existingActiveTerms = emptyList(),
+                llmConfig = LlmApiConfig(
+                    providerName = "Mock",
+                    baseUrl = server.url("/v1").toString(),
+                    apiKey = "sk-e2e",
+                    modelName = "mock"
+                )
+            )
+            assertTrue(builtRes.isSuccess)
+            val built = builtRes.getOrThrow()
+            val liveCorrector = OfflineTermCorrector(built.terms, enablePinyinFuzzy = true)
+            val nextSentence = liveCorrector.correct("电子波矢在第一布里渊曲边界处发生布拉格反射。")
+            assertTrue(nextSentence.correctedText.contains("Brillouin Zone"))
+        } finally {
+            server.shutdown()
+        }
+
+        // 5. Verify bundled <1MB models & specialized single-language ASR catalog
+        assertTrue(ModelCatalog.SILERO_VAD.bundledAssetPath != null)
+        assertTrue(ModelCatalog.GTCRN_DENOISER.bundledAssetPath != null)
+        assertTrue(ModelCatalog.ASR_MODELS.size >= 5)
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 6: Real-lecture #3a calibration + VAD hot-reload timestamp continuity
+    //             + pre/post-glossary stutter cleanup with exact highlight offsets.
+    // -------------------------------------------------------------------------
+    @Test
+    fun scenario6_realLectureAutoTuneVadReloadTimelineAndPostGlossaryFluency() {
+        val sr = 16000
+        val timeline = com.phy4l.tcfy.audio.VadTimelineTracker()
+
+        // 1. Simulate 30s of recording before AUTO triggers a VAD hot-reload
+        repeat(1500) { timeline.onSamplesFed(320) } // 30s
+        val beforeReload = timeline.rebase(
+            com.phy4l.tcfy.asr.VadSpeechChunk(startSampleIndex = 20L * sr, samples = FloatArray(10 * sr))
+        )
+        assertEquals(20_000L, (beforeReload.startSampleIndex * 1000L) / sr)
+
+        // VAD reloads at 30s (internal counter resets to 0) -> rebased segment MUST start at 30s, not 0s!
+        timeline.onVadRecreated()
+        repeat(500) { timeline.onSamplesFed(320) } // +10s -> 40s
+        val afterReload = timeline.rebase(
+            com.phy4l.tcfy.asr.VadSpeechChunk(startSampleIndex = 0L, samples = FloatArray(8 * sr))
+        )
+        assertEquals(30_000L, (afterReload.startSampleIndex * 1000L) / sr)
+        assertTrue(afterReload.startSampleIndex > beforeReload.startSampleIndex)
+
+        // 2. Pre + post-glossary fluency cleanup collapses homophone stutters ("军一军医的" -> "均一的")
+        //    and bridged restarts ("结合就结合自有能" -> "结合自由能") while preserving exact highlight spans
+        val terms = listOf(
+            GlossaryTerm(
+                canonicalTerm = "均一",
+                translation = "homogeneous",
+                aliases = listOf("军一", "军医")
+            ),
+            GlossaryTerm(
+                canonicalTerm = "结合自由能",
+                translation = "binding free energy",
+                aliases = listOf("结合自有能")
+            )
+        )
+        val corrector = OfflineTermCorrector(terms, enablePinyinFuzzy = true)
+
+        val raw1 = "这个就是一开始这个溶液也是那个军一军医的。然后这个这个"
+        val pre1 = com.phy4l.tcfy.audio.SpeechFluencyCleaner.clean(raw1)
+        val corr1Final = com.phy4l.tcfy.audio.SpeechFluencyCleaner.cleanPostCorrection(corrector.correct(pre1))
+        assertEquals("这个就是一开始这个溶液也是那个均一的。然后这个", corr1Final.correctedText)
+        assertTrue(corr1Final.spans.isNotEmpty())
+        val span1 = corr1Final.spans.first()
+        assertEquals("均一", corr1Final.correctedText.substring(span1.startIndex, span1.endIndex))
+
+        val raw2 = "我们去估算一下它的结合就结合自有能有多大"
+        val pre2 = com.phy4l.tcfy.audio.SpeechFluencyCleaner.clean(raw2)
+        val corr2 = corrector.correct(pre2)
+        assertEquals("我们去估算一下它的结合自由能有多大", corr2.correctedText)
     }
 
     private fun chatOkResponse(content: String): MockResponse {

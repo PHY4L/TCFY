@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,12 +41,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -63,18 +67,29 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phy4l.tcfy.asr.AsrLanguageMode
+import com.phy4l.tcfy.asr.ModelType
 import com.phy4l.tcfy.data.db.TranscriptSegmentEntity
 import com.phy4l.tcfy.data.export.SessionExporter
+import com.phy4l.tcfy.glossary.TermCorrectionSpan
 import com.phy4l.tcfy.ui.DetailTaskState
 import com.phy4l.tcfy.ui.TcfyViewModel
 import com.phy4l.tcfy.ui.record.SegmentQuickFixDialog
+import com.phy4l.tcfy.ui.record.TranscriptHighlightHelper
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
 import java.io.File
 
+private val detailSpanJson = Json { ignoreUnknownKeys = true }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SessionDetailScreen(
     sessionId: Long,
@@ -83,12 +98,15 @@ fun SessionDetailScreen(
 ) {
     val session by viewModel.observeSession(sessionId).collectAsState(initial = null)
     val segments by viewModel.observeSessionSegments(sessionId).collectAsState(initial = emptyList())
+    val settings by viewModel.settings.collectAsState()
+    val modelStates by viewModel.modelStates.collectAsState()
     val allTaskStates by viewModel.detailTaskStates.collectAsState()
     val taskState = allTaskStates[sessionId] ?: DetailTaskState()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = transcript, 1 = AI summary
     var showExportMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showRetranscribeDialog by remember { mutableStateOf(false) }
     var editingSegment by remember { mutableStateOf<TranscriptSegmentEntity?>(null) }
 
     // Async MediaPlayer state (never blocks UI thread on 90-min WAV files)
@@ -207,6 +225,20 @@ fun SessionDetailScreen(
                             viewModel.exportAndShareSession(sessionId, "srt")
                         }
                     )
+                    DropdownMenuItem(
+                        text = { Text("导出原始录音 (.wav)") },
+                        onClick = {
+                            showExportMenu = false
+                            viewModel.exportAndShareSession(sessionId, "wav")
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出调试诊断报告（含参数与原文对比）") },
+                        onClick = {
+                            showExportMenu = false
+                            viewModel.exportAndShareSession(sessionId, "diag")
+                        }
+                    )
                 }
             }
         }
@@ -314,7 +346,7 @@ fun SessionDetailScreen(
                 Text("AI 总结", fontSize = 12.sp, maxLines = 1, softWrap = false)
             }
             OutlinedButton(
-                onClick = { viewModel.retranscribeOffline(sessionId) },
+                onClick = { showRetranscribeDialog = true },
                 enabled = !taskState.isBusy,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1f)
@@ -434,6 +466,116 @@ fun SessionDetailScreen(
         }
     }
 
+    if (showRetranscribeDialog) {
+        val installedModels = remember(modelStates) { viewModel.getInstalledAsrModels() }
+        val rememberedId = settings.sessionAsrModels[sessionId]
+        val defaultModelId = remember(installedModels, rememberedId, settings.activeAsrModelId) {
+            installedModels.firstOrNull { it.id == rememberedId }?.id
+                ?: installedModels.firstOrNull { it.id == settings.activeAsrModelId }?.id
+                ?: installedModels.firstOrNull()?.id
+                ?: ""
+        }
+        val sessionLangDefault = remember(session?.asrLanguageCode, settings.asrLanguageMode) {
+            val code = session?.asrLanguageCode
+            AsrLanguageMode.entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+                ?: settings.asrLanguageMode
+        }
+        var chosenModelId by remember(defaultModelId) { mutableStateOf(defaultModelId) }
+        var chosenLang by remember(sessionLangDefault) { mutableStateOf(sessionLangDefault) }
+        val chosenDescriptor = installedModels.firstOrNull { it.id == chosenModelId }
+
+        AlertDialog(
+            onDismissRequest = { showRetranscribeDialog = false },
+            title = { Text("选择离线重转模型") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (installedModels.isEmpty()) {
+                        Text(
+                            text = "尚未安装离线语音识别模型，请先前往「模型设置」下载中文/英文或多语模型。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else {
+                        Text(
+                            text = "默认选中本条录音「录制时 / 上次重转」使用的模型，可按本堂课实际语种自由切换：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        installedModels.forEach { model ->
+                            val isRemembered = model.id == rememberedId
+                            val isGlobal = model.id == settings.activeAsrModelId
+                            val tag = when {
+                                isRemembered -> " · 录音/上次使用"
+                                isGlobal -> " · 当前全局"
+                                else -> ""
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { chosenModelId = model.id }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = chosenModelId == model.id,
+                                    onClick = { chosenModelId = model.id }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${model.displayName}$tag",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (chosenModelId == model.id) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        text = model.languageBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+
+                        if (chosenDescriptor?.type == ModelType.ASR_SENSEVOICE) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text("SenseVoice 语种偏好", style = MaterialTheme.typography.labelLarge)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                AsrLanguageMode.entries.forEach { lang ->
+                                    FilterChip(
+                                        selected = chosenLang == lang,
+                                        onClick = { chosenLang = lang },
+                                        label = { Text(lang.displayName, fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRetranscribeDialog = false
+                        viewModel.retranscribeOffline(
+                            sessionId = sessionId,
+                            modelId = chosenModelId.ifBlank { null },
+                            languageMode = if (chosenDescriptor?.type == ModelType.ASR_SENSEVOICE) chosenLang else null
+                        )
+                    },
+                    enabled = installedModels.isNotEmpty() && chosenModelId.isNotBlank()
+                ) { Text("开始重转") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRetranscribeDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     if (showRenameDialog && session != null) {
         var newTitle by remember(session) { mutableStateOf(session!!.title) }
         AlertDialog(
@@ -534,16 +676,62 @@ private fun DetailSegmentCard(
                     }
                 }
             }
+            val spans = remember(segment.correctionSpansJson) {
+                runCatching { detailSpanJson.decodeFromString<List<TermCorrectionSpan>>(segment.correctionSpansJson) }
+                    .getOrDefault(emptyList())
+            }
+            val highlightColor = MaterialTheme.colorScheme.primary
+            val annotatedSource = remember(segment.displaySourceText, segment.isRefined, spans, highlightColor) {
+                buildAnnotatedString {
+                    val txt = segment.displaySourceText
+                    append(txt)
+                    val ranges = TranscriptHighlightHelper.findSourceHighlightRanges(
+                        sourceText = txt,
+                        spans = spans,
+                        useExactOffsets = !segment.isRefined
+                    )
+                    for (r in ranges) {
+                        addStyle(
+                            style = SpanStyle(
+                                color = highlightColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start = r.first,
+                            end = r.last + 1
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = segment.displaySourceText,
+                text = annotatedSource,
                 style = MaterialTheme.typography.bodyLarge,
                 lineHeight = 24.sp
             )
             if (segment.displayTranslation.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val annotatedTranslation = remember(segment.displayTranslation, spans, highlightColor) {
+                    buildAnnotatedString {
+                        val tr = segment.displayTranslation
+                        append(tr)
+                        val trRanges = TranscriptHighlightHelper.findTranslationHighlightRanges(tr, spans)
+                        for (r in trRanges) {
+                            addStyle(
+                                style = SpanStyle(
+                                    color = highlightColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start = r.first,
+                                end = r.last + 1
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = segment.displayTranslation,
+                    text = annotatedTranslation,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

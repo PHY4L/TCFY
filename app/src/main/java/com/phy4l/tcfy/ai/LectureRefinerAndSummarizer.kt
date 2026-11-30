@@ -87,11 +87,12 @@ class LectureRefinerAndSummarizer(
 
             val systemPrompt = buildString {
                 appendLine("你是专业高校课堂速记校对与双语翻译专家。")
-                appendLine("输入文本来自教室 3-10 米远场离线语音识别，可能存在：同音错别字、中英混杂时英文被误转成谐音汉字、缺少断句标点或专业名词拼写偏差。")
+                appendLine("输入文本来自教室 3-10 米远场离线语音识别，可能存在：同音错别字、前后鼻音混淆、中英混杂时英文被误转成谐音汉字、演讲者口吃卡壳重复（如「这这个」「第一第第一步」「均一 均一的」「结合就结合自由能」「这是这个这是目标」）或表达不流畅的半截重说（如「这个就是计这个就叫……」「在过的过程中」「观察出/先这个/当然要，我们先把这个蛋白质结构观察出来」）。")
                 appendLine("任务：")
-                appendLine("1. 结合前后上下文与下方专业术语库，还原讲师原话（保留合理的中英混杂专业词，不凭空编造未说内容）；")
-                appendLine("2. $transInstruction；")
-                appendLine("3. 严格只输出 JSON 数组，格式为：[{\"id\": 数字ID, \"refined_text\": \"精修原文\", \"refined_translation\": \"精修译文\"}]，不要输出任何额外说明文字。")
+                appendLine("1. 结合前后上下文与下方专业术语库，还原讲师完整流畅的原意：去除明显口吃重复词、卡壳单字、多余「这个/然后/就是」填充词和半截卡壳重说，理顺语病与切分断句，但严禁删改合法专业叠词（如「液液分离」「液液相分离」「π-π」「一一对应」「层层递进」）且不凭空编造未说内容；")
+                appendLine("2. 若原句为英文讲授，请保持英文专业词为规范英文，不要在英文原文中混入中文术语；")
+                appendLine("3. $transInstruction；")
+                appendLine("4. 严格只输出 JSON 数组，格式为：[{\"id\": 数字ID, \"refined_text\": \"精修原文\", \"refined_translation\": \"精修译文\"}]，不要输出任何额外说明文字。")
                 if (glossaryBlock.isNotEmpty()) {
                     appendLine()
                     appendLine("【本课程专业术语库】")

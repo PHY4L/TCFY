@@ -27,6 +27,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ExpandLess
@@ -261,42 +263,90 @@ fun RecordScreen(
                 }
             )
 
-            if (showAcousticChips) {
-                TextButton(
-                    onClick = {
-                        val nextPinned = !settings.pinAcousticPresetBar
-                        viewModel.updatePinAcousticBar(nextPinned)
-                        if (!nextPinned) acousticBarExpanded = false
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = if (settings.pinAcousticPresetBar) "已常驻 · 点此改为选后收起" else "常驻显示",
-                        fontSize = 11.sp
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (recState.isRecording) {
+                    AssistChip(
+                        onClick = { viewModel.triggerLiveGlossaryBuild() },
+                        enabled = !recState.isBuildingLiveGlossary,
+                        leadingIcon = {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        label = {
+                            Text(
+                                text = if (recState.isBuildingLiveGlossary) "建词中..." else "AI词库",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                    )
+                    AssistChip(
+                        onClick = { viewModel.triggerLiveAutoTune() },
+                        leadingIcon = {
+                            Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        label = { Text("调参", fontSize = 11.sp, maxLines = 1) }
+                    )
+                } else {
+                    FilterChip(
+                        selected = settings.enableAutoLiveGlossary,
+                        onClick = { viewModel.updateAutoLiveGlossary(!settings.enableAutoLiveGlossary) },
+                        leadingIcon = {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        label = {
+                            Text(
+                                text = if (settings.enableAutoLiveGlossary) "开讲AI词库:开" else "开讲AI词库:关",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
                     )
                 }
             }
         }
 
         AnimatedVisibility(visible = showAcousticChips) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp)
-            ) {
-                items(AcousticPreset.entries) { preset ->
-                    val selected = settings.acousticPresetName == preset.name
-                    FilterChip(
-                        selected = selected,
+            Column(modifier = Modifier.fillMaxWidth()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp)
+                ) {
+                    items(AcousticPreset.entries) { preset ->
+                        val selected = settings.acousticPresetName == preset.name
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                viewModel.applyAcousticPreset(preset)
+                                if (!settings.pinAcousticPresetBar) {
+                                    acousticBarExpanded = false
+                                }
+                            },
+                            label = { Text(preset.displayName, fontSize = 12.sp) }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
                         onClick = {
-                            viewModel.applyAcousticPreset(preset)
-                            if (!settings.pinAcousticPresetBar) {
-                                acousticBarExpanded = false
-                            }
+                            val nextPinned = !settings.pinAcousticPresetBar
+                            viewModel.updatePinAcousticBar(nextPinned)
+                            if (!nextPinned) acousticBarExpanded = false
                         },
-                        label = { Text(preset.displayName, fontSize = 12.sp) }
-                    )
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            text = if (settings.pinAcousticPresetBar) "已常驻 · 改为选后收起" else "常驻显示此栏",
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
         }
@@ -429,6 +479,26 @@ fun RecordScreen(
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
                     )
+                    recState.autoTuneSummary?.let { summary ->
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    recState.liveGlossaryStatus?.let { status ->
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -693,26 +763,25 @@ private fun LiveSegmentCard(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            val annotatedSource = remember(segment.displaySourceText, spans, highlightColor) {
+            val annotatedSource = remember(segment.displaySourceText, segment.isRefined, spans, highlightColor) {
                 buildAnnotatedString {
                     val txt = segment.displaySourceText
                     append(txt)
-                    if (!segment.isRefined) {
-                        for (s in spans) {
-                            val start = s.startIndex.coerceIn(0, txt.length)
-                            val end = s.endIndex.coerceIn(start, txt.length)
-                            if (end > start) {
-                                addStyle(
-                                    style = SpanStyle(
-                                        color = highlightColor,
-                                        fontWeight = FontWeight.SemiBold,
-                                        textDecoration = TextDecoration.Underline
-                                    ),
-                                    start = start,
-                                    end = end
-                                )
-                            }
-                        }
+                    val ranges = TranscriptHighlightHelper.findSourceHighlightRanges(
+                        sourceText = txt,
+                        spans = spans,
+                        useExactOffsets = !segment.isRefined
+                    )
+                    for (r in ranges) {
+                        addStyle(
+                            style = SpanStyle(
+                                color = highlightColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start = r.first,
+                            end = r.last + 1
+                        )
                     }
                 }
             }
@@ -726,8 +795,26 @@ private fun LiveSegmentCard(
 
             if (segment.displayTranslation.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
+                val annotatedTranslation = remember(segment.displayTranslation, spans, highlightColor) {
+                    buildAnnotatedString {
+                        val tr = segment.displayTranslation
+                        append(tr)
+                        val trRanges = TranscriptHighlightHelper.findTranslationHighlightRanges(tr, spans)
+                        for (r in trRanges) {
+                            addStyle(
+                                style = SpanStyle(
+                                    color = highlightColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start = r.first,
+                                end = r.last + 1
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = segment.displayTranslation,
+                    text = annotatedTranslation,
                     fontSize = if (largeFont) 16.sp else 14.sp,
                     lineHeight = if (largeFont) 23.sp else 20.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -8,8 +8,13 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.phy4l.tcfy.TcfyApplication
+import com.phy4l.tcfy.ai.ConfirmedBucketAction
+import com.phy4l.tcfy.ai.GlossaryPackClassifier
+import com.phy4l.tcfy.ai.GlossaryPackSummary
+import com.phy4l.tcfy.ai.GlossarySplitPlan
 import com.phy4l.tcfy.ai.RefinementProgress
 import com.phy4l.tcfy.asr.AsrLanguageMode
+import com.phy4l.tcfy.asr.MirrorProbeResult
 import com.phy4l.tcfy.asr.ModelDescriptor
 import com.phy4l.tcfy.asr.ModelInstallState
 import com.phy4l.tcfy.audio.AcousticPreset
@@ -61,6 +66,7 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
     private val modelManager = app.modelManager
     private val coordinator = app.recordingCoordinator
     private val refiner = app.refinerAndSummarizer
+    private val glossaryPackClassifier = app.glossaryPackClassifier
     private val llmClient = app.llmClient
 
     val recordingState: StateFlow<RecordingUiState> = coordinator.state
@@ -95,6 +101,12 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _detailTaskStates = MutableStateFlow<Map<Long, DetailTaskState>>(emptyMap())
     val detailTaskStates: StateFlow<Map<Long, DetailTaskState>> = _detailTaskStates.asStateFlow()
+
+    private val _mirrorProbeResults = MutableStateFlow<List<MirrorProbeResult>>(emptyList())
+    val mirrorProbeResults: StateFlow<List<MirrorProbeResult>> = _mirrorProbeResults.asStateFlow()
+
+    private val _isProbingMirrors = MutableStateFlow(false)
+    val isProbingMirrors: StateFlow<Boolean> = _isProbingMirrors.asStateFlow()
 
     private val _toastChannel = Channel<String>(Channel.BUFFERED)
     val toastMessages: Flow<String> = _toastChannel.receiveAsFlow()
@@ -134,6 +146,34 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
     fun bookmarkCurrent() {
         coordinator.requestBookmarkCurrentOrNext()
         postToast("已标记课堂重点")
+    }
+
+    fun triggerLiveAutoTune() {
+        viewModelScope.launch {
+            val res = coordinator.triggerManualAutoTune()
+            res.fold(
+                onSuccess = { decision ->
+                    postToast("智能调参完成：${decision.summaryReason}")
+                },
+                onFailure = { err ->
+                    postToast(err.message ?: "暂时无法调参")
+                }
+            )
+        }
+    }
+
+    fun triggerLiveGlossaryBuild() {
+        viewModelScope.launch {
+            val res = coordinator.buildOrUpdateLiveGlossary(isAutoTrigger = false)
+            res.fold(
+                onSuccess = { built ->
+                    postToast("已现场创建并启用「${built.packName}」（${built.terms.size} 词）")
+                },
+                onFailure = { err ->
+                    postToast(err.message ?: "现场建词库失败")
+                }
+            )
+        }
     }
 
     fun clearRecordingError() {
@@ -282,11 +322,22 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun retranscribeOffline(sessionId: Long) {
+    fun getInstalledAsrModels(): List<ModelDescriptor> =
+        com.phy4l.tcfy.asr.ModelCatalog.ASR_MODELS.filter { modelManager.isInstalled(it) }
+
+    fun retranscribeOffline(
+        sessionId: Long,
+        modelId: String? = null,
+        languageMode: AsrLanguageMode? = null
+    ) {
         if (_detailTaskStates.value[sessionId]?.isBusy == true) return
         viewModelScope.launch {
             updateTaskState(sessionId, DetailTaskState(isBusy = true, progress = 0.05f, statusText = "启动离线重转写..."))
-            val res = coordinator.retranscribeSessionOffline(sessionId) { pct, msg ->
+            val res = coordinator.retranscribeSessionOffline(
+                sessionId = sessionId,
+                overrideModelId = modelId,
+                overrideLanguageMode = languageMode
+            ) { pct, msg ->
                 updateTaskState(sessionId, DetailTaskState(isBusy = true, progress = pct, statusText = msg))
             }
             res.fold(
@@ -309,17 +360,38 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
     fun exportAndShareSession(sessionId: Long, format: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val session = db.lectureDao().getSession(sessionId) ?: return@launch
+            if (format == "wav") {
+                val wavFile = File(session.audioFilePath)
+                if (!wavFile.exists()) {
+                    postToast("找不到原始录音文件")
+                    return@launch
+                }
+                shareFile(wavFile, "audio/wav", "分享原始课堂录音 (WAV)")
+                return@launch
+            }
             val segs = db.lectureDao().getSegments(sessionId)
             val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
             val safeName = session.title.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(40)
+            val curSettings = settings.value
             val (ext, mime, content) = when (format) {
                 "srt" -> Triple("srt", "text/plain", SessionExporter.toSrt(segs))
                 "txt" -> Triple("txt", "text/plain", SessionExporter.toPlainText(session, segs))
+                "diag" -> Triple(
+                    "txt",
+                    "text/plain",
+                    SessionExporter.toDiagnosticReport(
+                        session = session,
+                        segments = segs,
+                        settings = curSettings,
+                        recordedModelId = curSettings.sessionAsrModels[sessionId].orEmpty()
+                    )
+                )
                 else -> Triple("md", "text/markdown", SessionExporter.toMarkdown(session, segs))
             }
-            val file = File(exportsDir, "${safeName}_${session.id}.$ext")
+            val suffix = if (format == "diag") "_diag" else ""
+            val file = File(exportsDir, "${safeName}_${session.id}${suffix}.$ext")
             file.writeText(content, Charsets.UTF_8)
-            shareFile(file, mime, "分享课堂记录 (${ext.uppercase()})")
+            shareFile(file, mime, if (format == "diag") "分享声学与识别诊断报告" else "分享课堂记录 (${ext.uppercase()})")
         }
     }
 
@@ -344,10 +416,267 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateGlossaryPackInfo(pack: GlossaryPackEntity, newName: String, newDescription: String) {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.glossaryDao().updatePack(
+                pack.copy(name = cleanName, description = newDescription.trim())
+            )
+            postToast("已更新词库：$cleanName")
+        }
+    }
+
     fun deleteGlossaryPack(pack: GlossaryPackEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             db.glossaryDao().deletePack(pack)
             postToast("已删除术语库：${pack.name}")
+        }
+    }
+
+    fun suggestGlossarySplitClassification(
+        pack: GlossaryPackEntity,
+        onResult: (GlossarySplitPlan) -> Unit
+    ) {
+        viewModelScope.launch {
+            val plan = withContext(Dispatchers.IO) {
+                val sourceTerms = db.glossaryDao().getEntriesByPack(pack.id).map { it.toDomain() }
+                val allPacks = db.glossaryDao().getAllPacksOnce().filter { it.id != pack.id }
+                val summaries = allPacks.map { other ->
+                    val samples = db.glossaryDao().getEntriesByPack(other.id)
+                        .take(20)
+                        .map { it.canonicalTerm }
+                    GlossaryPackSummary(
+                        id = other.id,
+                        name = other.name,
+                        description = other.description,
+                        sampleTerms = samples
+                    )
+                }
+                glossaryPackClassifier.suggestSplitClassification(
+                    sourcePackName = pack.name,
+                    sourceDescription = pack.description,
+                    sourceTerms = sourceTerms,
+                    existingTargetPacks = summaries,
+                    llmConfig = settings.value.llmConfig
+                )
+            }
+            onResult(plan)
+        }
+    }
+
+    fun applyGlossarySplitPlan(
+        sourcePack: GlossaryPackEntity,
+        actions: List<ConfirmedBucketAction>,
+        deleteSourceIfEmpty: Boolean,
+        onDone: (sourceDeleted: Boolean) -> Unit = {}
+    ) {
+        if (actions.isEmpty()) return
+        viewModelScope.launch {
+            data class SplitOutcome(
+                val createdPacksCount: Int,
+                val existingPacksTouched: Int,
+                val insertedTermsCount: Int,
+                val mergedDuplicatesCount: Int,
+                val sourceDeleted: Boolean
+            )
+
+            val outcome = withContext(Dispatchers.IO) {
+                val dao = db.glossaryDao()
+                val existingOtherPacks = dao.getAllPacksOnce().filter { it.id != sourcePack.id }
+                val existingById = existingOtherPacks.associateBy { it.id }
+                val createdPackByName = mutableMapOf<String, Long>()
+                val touchedExistingIds = mutableSetOf<Long>()
+                val movedEntryIds = mutableSetOf<Long>()
+
+                var totalInserted = 0
+                var totalMergedDuplicates = 0
+
+                for (action in actions) {
+                    if (action.terms.isEmpty()) continue
+                    val targetPackId: Long? = if (action.targetExistingPackId != null) {
+                        val target = existingById[action.targetExistingPackId]
+                        if (target != null) {
+                            touchedExistingIds.add(target.id)
+                            target.id
+                        } else {
+                            null
+                        }
+                    } else {
+                        val cleanName = action.newPackName.trim()
+                        if (cleanName.isBlank()) {
+                            null
+                        } else {
+                            val key = cleanName.lowercase()
+                            val existingSameName = existingOtherPacks.firstOrNull {
+                                it.name.trim().equals(cleanName, ignoreCase = true)
+                            }
+                            when {
+                                createdPackByName.containsKey(key) -> createdPackByName[key]
+                                existingSameName != null -> {
+                                    touchedExistingIds.add(existingSameName.id)
+                                    existingSameName.id
+                                }
+                                else -> {
+                                    val newId = dao.insertPack(
+                                        GlossaryPackEntity(
+                                            name = cleanName,
+                                            description = action.newPackDescription.trim(),
+                                            isActive = true
+                                        )
+                                    )
+                                    createdPackByName[key] = newId
+                                    newId
+                                }
+                            }
+                        }
+                    }
+
+                    if (targetPackId == null || targetPackId == sourcePack.id) continue
+
+                    val targetExistingTerms = dao.getEntriesByPack(targetPackId).map { it.toDomain() }
+                    val mergePlan = GlossaryPackClassifier.planDeduplicatedMerge(targetExistingTerms, action.terms)
+
+                    mergePlan.updatedExistingTerms.forEach { term ->
+                        dao.insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+                    }
+                    if (mergePlan.newTermsToInsert.isNotEmpty()) {
+                        dao.insertEntries(
+                            mergePlan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
+                        )
+                    }
+
+                    totalInserted += mergePlan.newTermsToInsert.size
+                    totalMergedDuplicates += mergePlan.mergedDuplicateCount
+                    action.terms.forEach { t -> if (t.id > 0L) movedEntryIds.add(t.id) }
+                }
+
+                if (movedEntryIds.isNotEmpty()) {
+                    movedEntryIds.chunked(500).forEach { chunk ->
+                        dao.deleteEntriesByIds(chunk)
+                    }
+                }
+
+                var sourceDeleted = false
+                if (deleteSourceIfEmpty && dao.getEntriesByPack(sourcePack.id).isEmpty()) {
+                    dao.deletePack(sourcePack)
+                    sourceDeleted = true
+                }
+
+                SplitOutcome(
+                    createdPacksCount = createdPackByName.size,
+                    existingPacksTouched = touchedExistingIds.size,
+                    insertedTermsCount = totalInserted,
+                    mergedDuplicatesCount = totalMergedDuplicates,
+                    sourceDeleted = sourceDeleted
+                )
+            }
+
+            val summary = buildString {
+                append("智能归类完成：")
+                if (outcome.createdPacksCount > 0) append("新建 ${outcome.createdPacksCount} 个词库，")
+                if (outcome.existingPacksTouched > 0) append("并入 ${outcome.existingPacksTouched} 个已有词库，")
+                append("新增 ${outcome.insertedTermsCount} 词")
+                if (outcome.mergedDuplicatesCount > 0) append("，合并重复 ${outcome.mergedDuplicatesCount} 词")
+            }
+            postToast(summary)
+            onDone(outcome.sourceDeleted)
+        }
+    }
+
+    fun moveGlossaryEntries(
+        sourcePack: GlossaryPackEntity,
+        entryIds: Set<Long>,
+        targetExistingPackId: Long?,
+        newPackName: String = "",
+        newPackDescription: String = "",
+        onDone: () -> Unit = {}
+    ) {
+        if (entryIds.isEmpty()) return
+        viewModelScope.launch {
+            data class MoveOutcome(
+                val targetName: String,
+                val insertedCount: Int,
+                val mergedDuplicatesCount: Int
+            )
+
+            val outcome = withContext(Dispatchers.IO) {
+                val dao = db.glossaryDao()
+                val sourceEntries = dao.getEntriesByPack(sourcePack.id).filter { it.id in entryIds }
+                if (sourceEntries.isEmpty()) return@withContext null
+
+                val otherPacks = dao.getAllPacksOnce().filter { it.id != sourcePack.id }
+                val (targetPackId, targetPackName) = if (targetExistingPackId != null) {
+                    val found = otherPacks.firstOrNull { it.id == targetExistingPackId }
+                        ?: return@withContext null
+                    found.id to found.name
+                } else {
+                    val cleanName = newPackName.trim()
+                    if (cleanName.isBlank()) return@withContext null
+                    val existingSame = otherPacks.firstOrNull { it.name.trim().equals(cleanName, ignoreCase = true) }
+                    if (existingSame != null) {
+                        existingSame.id to existingSame.name
+                    } else {
+                        val newId = dao.insertPack(
+                            GlossaryPackEntity(
+                                name = cleanName,
+                                description = newPackDescription.trim(),
+                                isActive = true
+                            )
+                        )
+                        newId to cleanName
+                    }
+                }
+
+                val existingTargetTerms = dao.getEntriesByPack(targetPackId).map { it.toDomain() }
+                val movingTerms = sourceEntries.map { it.toDomain() }
+                val mergePlan = GlossaryPackClassifier.planDeduplicatedMerge(existingTargetTerms, movingTerms)
+
+                mergePlan.updatedExistingTerms.forEach { term ->
+                    dao.insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+                }
+                if (mergePlan.newTermsToInsert.isNotEmpty()) {
+                    dao.insertEntries(
+                        mergePlan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
+                    )
+                }
+
+                sourceEntries.map { it.id }.chunked(500).forEach { chunk ->
+                    dao.deleteEntriesByIds(chunk)
+                }
+
+                MoveOutcome(
+                    targetName = targetPackName,
+                    insertedCount = mergePlan.newTermsToInsert.size,
+                    mergedDuplicatesCount = mergePlan.mergedDuplicateCount
+                )
+            }
+
+            if (outcome != null) {
+                val msg = buildString {
+                    append("已移动至「${outcome.targetName}」：新增 ${outcome.insertedCount} 词")
+                    if (outcome.mergedDuplicatesCount > 0) {
+                        append("，合并重复 ${outcome.mergedDuplicatesCount} 词")
+                    }
+                }
+                postToast(msg)
+                onDone()
+            } else {
+                postToast("未找到可移动的词条或目标词库")
+            }
+        }
+    }
+
+    fun deleteGlossaryEntries(entryIds: Set<Long>, onDone: () -> Unit = {}) {
+        if (entryIds.isEmpty()) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                entryIds.toList().chunked(500).forEach { chunk ->
+                    db.glossaryDao().deleteEntriesByIds(chunk)
+                }
+            }
+            postToast("已删除 ${entryIds.size} 条术语")
+            onDone()
         }
     }
 
@@ -488,12 +817,20 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepo.updatePinyinFix(enabled) }
     }
 
+    fun updateFluencyCleanup(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.updateFluencyCleanup(enabled) }
+    }
+
     fun updateLargeFont(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.updateLargeFont(enabled) }
     }
 
     fun updatePinAcousticBar(pinned: Boolean) {
         viewModelScope.launch { settingsRepo.updatePinAcousticBar(pinned) }
+    }
+
+    fun updateAutoLiveGlossary(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.updateAutoLiveGlossary(enabled) }
     }
 
     fun updateMirrorSettings(useDomestic: Boolean, customBase: String) {
@@ -524,15 +861,50 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectActiveAsrModel(descriptor: ModelDescriptor) {
+        if (!descriptor.type.isAsrModel || !modelManager.isInstalled(descriptor)) return
+        viewModelScope.launch {
+            settingsRepo.updateActiveAsrModelId(descriptor.id)
+            postToast("已切换当前离线识别模型：${descriptor.displayName}")
+        }
+    }
+
+    fun probeMirrorLatencies() {
+        if (_isProbingMirrors.value) return
+        viewModelScope.launch {
+            _isProbingMirrors.value = true
+            try {
+                val s = settings.value
+                val results = modelManager.probeMirrorLatencies(
+                    useDomesticMirror = s.useDomesticMirror,
+                    customMirrorBase = s.customMirrorBase
+                )
+                _mirrorProbeResults.value = results
+                val fastest = results.firstOrNull { it.reachable }
+                if (fastest != null) {
+                    postToast("测速完成：最快镜像 ${fastest.candidate.mirror.label} (${fastest.latencyMs}ms)")
+                } else {
+                    postToast("当前网络暂不可达各镜像源，请检查网络或使用「本地导入」")
+                }
+            } finally {
+                _isProbingMirrors.value = false
+            }
+        }
+    }
+
     fun downloadModel(descriptor: ModelDescriptor) {
         viewModelScope.launch {
             val s = settings.value
+            val hadActiveAsr = modelManager.resolveActiveAsrModel(s.activeAsrModelId) != null
             val res = modelManager.downloadModel(
                 descriptor = descriptor,
                 useDomesticMirror = s.useDomesticMirror,
                 customMirrorBase = s.customMirrorBase
             )
             if (res.isSuccess) {
+                if (descriptor.type.isAsrModel && !hadActiveAsr) {
+                    settingsRepo.updateActiveAsrModelId(descriptor.id)
+                }
                 postToast("${descriptor.displayName} 下载完成")
             }
         }
@@ -540,9 +912,14 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importLocalModel(descriptor: ModelDescriptor, uri: Uri) {
         viewModelScope.launch {
+            val s = settings.value
+            val hadActiveAsr = modelManager.resolveActiveAsrModel(s.activeAsrModelId) != null
             val name = resolveFileName(uri) ?: "model.onnx"
             val res = modelManager.importLocalModel(descriptor, uri, name)
             if (res.isSuccess) {
+                if (descriptor.type.isAsrModel && !hadActiveAsr) {
+                    settingsRepo.updateActiveAsrModelId(descriptor.id)
+                }
                 postToast("已导入 ${descriptor.displayName}")
             }
         }
@@ -550,7 +927,13 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteModel(descriptor: ModelDescriptor) {
         modelManager.deleteModel(descriptor)
-        postToast("已移除 ${descriptor.displayName}")
+        if (descriptor.id == settings.value.activeAsrModelId) {
+            val fallback = modelManager.resolveActiveAsrModel("")
+            if (fallback != null) {
+                viewModelScope.launch { settingsRepo.updateActiveAsrModelId(fallback.id) }
+            }
+        }
+        postToast(if (descriptor.bundledAssetPath != null) "已恢复内置模型：${descriptor.displayName}" else "已移除 ${descriptor.displayName}")
     }
 
     private fun resolveFileName(uri: Uri): String? {

@@ -2,13 +2,14 @@ package com.phy4l.tcfy.data.export
 
 import com.phy4l.tcfy.data.db.LectureSessionEntity
 import com.phy4l.tcfy.data.db.TranscriptSegmentEntity
+import com.phy4l.tcfy.data.prefs.AppSettings
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Exports lecture transcripts, bilingual translations, bookmarks, and AI summaries to
- * Markdown (.md), plain bilingual text (.txt), and SubRip subtitles (.srt).
+ * Exports lecture transcripts, bilingual translations, bookmarks, AI summaries, and
+ * privacy-safe acoustic/ASR diagnostic reports (never includes LLM API keys).
  */
 object SessionExporter {
 
@@ -78,6 +79,50 @@ object SessionExporter {
                 sb.appendLine(seg.displayTranslation)
             }
             sb.appendLine()
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Generates a privacy-safe acoustic & ASR diagnostic dump (no API key or credentials)
+     * so users can share settings + raw vs corrected text for DSP/ASR tuning.
+     */
+    fun toDiagnosticReport(
+        session: LectureSessionEntity,
+        segments: List<TranscriptSegmentEntity>,
+        settings: AppSettings,
+        recordedModelId: String = ""
+    ): String {
+        val dsp = settings.dspConfig
+        val sb = StringBuilder()
+        sb.appendLine("TCFY 声学与识别诊断报告（不含任何 API Key）")
+        sb.appendLine("=".repeat(48))
+        sb.appendLine("标题: ${session.title}")
+        sb.appendLine("时长: ${formatTimestamp(session.durationMs)}")
+        sb.appendLine("录制声学预设: ${session.acousticPresetName}")
+        sb.appendLine("录制语种偏好: ${session.asrLanguageCode}")
+        sb.appendLine("录制/重转模型: ${recordedModelId.ifBlank { settings.activeAsrModelId }}")
+        sb.appendLine("启用术语库: ${session.glossarySnapshotName.ifBlank { "(无)" }}")
+        sb.appendLine()
+        sb.appendLine("[当前 DSP / VAD 参数快照]")
+        sb.appendLine("- audioSourceMode: ${dsp.audioSourceMode.name}")
+        sb.appendLine("- denoiseLevel: ${dsp.denoiseLevel.name} (wetMix=${dsp.denoiseLevel.wetMix})")
+        sb.appendLine("- highPassCutoffHz: ${dsp.highPassCutoffHz} (enabled=${dsp.enableHighPass})")
+        sb.appendLine("- agc: enabled=${dsp.enableAgc}, targetRms=${dsp.targetRmsDbfs}dBFS, maxGain=+${dsp.maxGainDb}dB, floor=${dsp.agcSilenceFloorDbfs}dBFS")
+        sb.appendLine("- vad: threshold=${dsp.vadThreshold}, minSilence=${dsp.vadMinSilenceSec}s, maxSpeech=${dsp.vadMaxSpeechSec}s")
+        sb.appendLine("- paAntiResonance: ${dsp.paAntiResonance}, fastSpeechMode: ${dsp.fastSpeechMode}")
+        sb.appendLine("- fluencyCleanup: ${settings.enableFluencyCleanup}, pinyinFix: ${settings.enablePinyinTermCorrection}")
+        sb.appendLine()
+        sb.appendLine("[转写对比 (RAW vs CORRECTED)]")
+        for (seg in segments) {
+            sb.appendLine("[${formatTimestamp(seg.startMs)} - ${formatTimestamp(seg.endMs)}] lang=${seg.detectedLang}")
+            sb.appendLine("  RAW : ${seg.rawText}")
+            if (seg.correctedText != seg.rawText) {
+                sb.appendLine("  CORR: ${seg.correctedText}")
+            }
+            if (seg.refinedText.isNotBlank()) {
+                sb.appendLine("  AI  : ${seg.refinedText}")
+            }
         }
         return sb.toString()
     }
