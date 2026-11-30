@@ -39,7 +39,7 @@ flowchart LR
 
 | 包路径 | 核心文件 | 运行环境边界 | 职责说明 |
 | :--- | :--- | :--- | :--- |
-| `audio/` | `AcousticPreset.kt`、`FarFieldDspPipeline.kt`、`AudioChunkPreprocessor.kt`、`LiveAcousticAutoTuner.kt`、`CrashSafeWavWriter.kt`、`ClassroomAudioCapturer.kt` | **除 `ClassroomAudioCapturer` 外为纯 JVM** | 声学预设（含 AUTO/轻声/快语速）、远场 DSP 与 PA 抗混响均衡、段级归一化与重叠防截断、实时自适应调参、防崩溃 WAV 与麦克风采集 |
+| `audio/` | `AcousticPreset.kt`、`FarFieldDspPipeline.kt`、`AudioChunkPreprocessor.kt`（含 `VadTimelineTracker`）、`SpeechFluencyCleaner.kt`、`LiveAcousticAutoTuner.kt`、`CrashSafeWavWriter.kt`、`ClassroomAudioCapturer.kt` | **除 `ClassroomAudioCapturer` 外为纯 JVM** | 声学预设（含 AUTO/轻声/快语速）、远场清晰度均衡/停顿向下扩展与 PA 抗混响 DSP、段级归一化/重叠防截断与 VAD 热重建时间轴追踪、口吃重说清理、实时自适应调参、防崩溃 WAV 与麦克风采集 |
 | `asr/` | `AsrInterfaces.kt`、`ModelCatalog.kt`、`MirrorLatencySelector.kt`、`ModelManager.kt`、`SherpaEngines.kt` | **MirrorLatencySelector / ModelCatalog 为纯 JVM**，其余 Android/JNI | 多架构离线 ASR 工厂（SenseVoice / Paraformer-ZH / Whisper-EN / Wenet-Yue）、内置 <1MB 模型释放、多镜像并发测速排序与本地导入 |
 | `glossary/` | `GlossaryModels.kt`、`BuiltInGlossaries.kt`、`GlossaryImporter.kt`、`OfflineTermCorrector.kt`、`PhoneticUtils.kt` | **纯 JVM** | 术语数据结构、内置课程词库（分子生物学/物理/CS-AI）、CSV(UTF-8/GBK)/TXT/JSON 导入导出、三层离线纠错与口音模糊音拼音相似度 |
 | `ai/` | `LlmPresets.kt`、`OpenAiCompatibleClient.kt`、`TranslationEngine.kt`、`LectureRefinerAndSummarizer.kt`、`LiveGlossaryBuilder.kt` | **纯 JVM** | OpenAI 兼容接口客户端、主流国内模型预设、占位符术语保护与离线保底翻译路由、课后滑窗精修总结与开讲前几分钟 AI 现场建词库 |

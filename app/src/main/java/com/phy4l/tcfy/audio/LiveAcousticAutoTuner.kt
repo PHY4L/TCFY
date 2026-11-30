@@ -202,24 +202,38 @@ class LiveAcousticAutoTuner(
 
             isUltraSoft -> {
                 val ultraQuiet = snap.p90InputDbfs <= -50f
+                // High-gain AGC (+34..+38 dB) already lifts speech into -18 dBFS before Silero VAD.
+                // Setting VAD too low (0.16) causes amplified room reverb to hold VAD open into
+                // endless 10s forced splits; when forcedSplitRate >= 45%, tighten VAD to recover pauses.
+                val severeForcedSplits = snap.chunkCount >= 3 && snap.forcedSplitRate >= 0.45f
+                val targetVadThreshold = when {
+                    severeForcedSplits -> 0.30f
+                    ultraQuiet -> 0.22f
+                    else -> 0.24f
+                }
                 val next = currentConfig.copy(
-                    highPassCutoffHz = 80f,
+                    highPassCutoffHz = 105f,
                     enableHighPass = true,
                     enableAgc = true,
                     targetRmsDbfs = -17f,
                     maxGainDb = if (ultraQuiet) 38f else 34f,
                     agcSilenceFloorDbfs = (snap.medianNoiseFloorDbfs + 2f).coerceIn(-74f, -62f),
                     denoiseLevel = DenoiseLevel.LIGHT,
-                    vadThreshold = if (ultraQuiet) 0.16f else 0.20f,
-                    vadMinSilenceSec = if (isFastSpeech) 0.42f else 0.55f,
+                    vadThreshold = targetVadThreshold,
+                    vadMinSilenceSec = if (isFastSpeech || severeForcedSplits) 0.42f else 0.50f,
                     vadMaxSpeechSec = if (isFastSpeech) 10.0f else 12.0f,
                     paAntiResonance = false,
                     fastSpeechMode = isFastSpeech
                 )
+                val reasonText = if (severeForcedSplits) {
+                    "检测到轻声远场持续连切（音量 ${snap.p90InputDbfs.roundToInt()}dBFS），已提升增益至 +${next.maxGainDb.roundToInt()}dB 并收紧 VAD 门限至 ${"%.2f".format(next.vadThreshold)} 恢复自然断句"
+                } else {
+                    "检测到轻声远场（音量 ${snap.p90InputDbfs.roundToInt()}dBFS），已提升增益至 +${next.maxGainDb.roundToInt()}dB、开启 105Hz 去低频与清晰度均衡（VAD ${"%.2f".format(next.vadThreshold)}）"
+                }
                 Triple(
                     DiagnosedAcousticScene.ULTRA_SOFT_FAR_FIELD,
                     next,
-                    "检测到轻声远场（音量 ${snap.p90InputDbfs.roundToInt()}dBFS），已提升增益至 +${next.maxGainDb.roundToInt()}dB、降低 VAD 门限至 ${"%.2f".format(next.vadThreshold)}"
+                    reasonText
                 )
             }
 
@@ -291,7 +305,7 @@ class LiveAcousticAutoTuner(
             }
         }
 
-        val needsVadRebuild = abs(tuned.vadThreshold - currentConfig.vadThreshold) >= 0.04f ||
+        val needsVadRebuild = abs(tuned.vadThreshold - currentConfig.vadThreshold) >= 0.035f ||
             abs(tuned.vadMinSilenceSec - currentConfig.vadMinSilenceSec) >= 0.08f ||
             abs(tuned.vadMaxSpeechSec - currentConfig.vadMaxSpeechSec) >= 1.5f
 

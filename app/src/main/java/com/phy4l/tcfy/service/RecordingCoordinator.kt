@@ -26,6 +26,8 @@ import com.phy4l.tcfy.audio.LiveAcousticAutoTuner
 import com.phy4l.tcfy.audio.SpeechChunkOverlapBuffer
 import com.phy4l.tcfy.audio.SpeechEnhancer
 import com.phy4l.tcfy.audio.SpeechFluencyCleaner
+import com.phy4l.tcfy.audio.VadTimelineTracker
+import kotlin.math.abs
 import com.phy4l.tcfy.data.db.GlossaryEntryEntity
 import com.phy4l.tcfy.data.db.GlossaryPackEntity
 import com.phy4l.tcfy.data.db.LectureSessionEntity
@@ -504,6 +506,8 @@ class RecordingCoordinator(
                                 val accepted = processSpeechChunk(
                                     sessionId = sessionId,
                                     chunk = stitched.chunk,
+                                    rawStartSampleIndex = chunk.startSampleIndex,
+                                    rawSampleCount = chunk.samples.size,
                                     hasPrependedOverlap = stitched.hasPrependedOverlap,
                                     previousText = lastAcceptedText,
                                     asrEngine = loadedAsr,
@@ -539,6 +543,8 @@ class RecordingCoordinator(
                 var lastPartialDispatchMs = 0L
                 var frameCounter = 0
                 var activeVad: VadSegmenter? = loadedVad
+                var activeVadConfig: FarFieldDspConfig = settings.dspConfig
+                val vadTimeline = VadTimelineTracker()
 
                 try {
                     capturer.captureLoop(
@@ -552,21 +558,30 @@ class RecordingCoordinator(
                             // 2. Run software far-field DSP + optional GTCRN
                             val enhanced = pipeline.processPcm16(pcm, count)
 
-                            // 2.5 Safe hot-reload of Silero VAD when auto-tuner or user updates VAD thresholds
+                            // 2.5 Safe hot-reload of Silero VAD ONLY when VAD parameters actually changed,
+                            //     rebasing flushed chunks & advancing vadTimeline epoch so timestamps never reset to 00:00!
                             val reloadCfg = pendingVadReloadConfig.getAndSet(null)
                             if (reloadCfg != null && activeVad != null && modelManager.isInstalled(ModelCatalog.SILERO_VAD)) {
-                                val flushed = runCatching { activeVad?.flush().orEmpty() }.getOrDefault(emptyList())
-                                flushed.forEach { chunkChannel.trySend(it) }
-                                runCatching { activeVad?.close() }
-                                activeVad = runCatching {
-                                    SherpaSileroVadEngine(
-                                        sileroModelFile = modelManager.getPrimaryModelFile(ModelCatalog.SILERO_VAD),
-                                        threshold = reloadCfg.vadThreshold,
-                                        minSilenceDurationSec = reloadCfg.vadMinSilenceSec,
-                                        maxSpeechDurationSec = reloadCfg.vadMaxSpeechSec
-                                    )
-                                }.getOrNull()
-                                partialCount = 0
+                                val vadParamsChanged =
+                                    abs(reloadCfg.vadThreshold - activeVadConfig.vadThreshold) >= 0.005f ||
+                                        abs(reloadCfg.vadMinSilenceSec - activeVadConfig.vadMinSilenceSec) >= 0.01f ||
+                                        abs(reloadCfg.vadMaxSpeechSec - activeVadConfig.vadMaxSpeechSec) >= 0.1f
+                                if (vadParamsChanged) {
+                                    val flushed = runCatching { activeVad?.flush().orEmpty() }.getOrDefault(emptyList())
+                                    flushed.forEach { chunkChannel.trySend(vadTimeline.rebase(it)) }
+                                    runCatching { activeVad?.close() }
+                                    vadTimeline.onVadRecreated()
+                                    activeVad = runCatching {
+                                        SherpaSileroVadEngine(
+                                            sileroModelFile = modelManager.getPrimaryModelFile(ModelCatalog.SILERO_VAD),
+                                            threshold = reloadCfg.vadThreshold,
+                                            minSilenceDurationSec = reloadCfg.vadMinSilenceSec,
+                                            maxSpeechDurationSec = reloadCfg.vadMaxSpeechSec
+                                        )
+                                    }.getOrNull()
+                                    activeVadConfig = reloadCfg
+                                    partialCount = 0
+                                }
                             }
 
                             frameCounter++
@@ -592,6 +607,7 @@ class RecordingCoordinator(
                             val vad = activeVad
                             if (vad != null) {
                                 vad.acceptSamples(enhanced)
+                                vadTimeline.onSamplesFed(enhanced.size)
                                 val speechNow = vad.isSpeechDetected()
                                 if (speechNow != _state.value.isSpeechActive) {
                                     _state.update { it.copy(isSpeechActive = speechNow) }
@@ -617,19 +633,19 @@ class RecordingCoordinator(
                                     val seg = vad.pollSegment() ?: break
                                     partialCount = 0
                                     _state.update { it.copy(partialTranscript = "") }
-                                    chunkChannel.trySend(seg)
+                                    chunkChannel.trySend(vadTimeline.rebase(seg))
                                 }
                             }
                         }
                     )
                     if (activeVad != null) {
                         val remaining = runCatching { activeVad?.flush().orEmpty() }.getOrDefault(emptyList())
-                        remaining.forEach { chunkChannel.trySend(it) }
+                        remaining.forEach { chunkChannel.trySend(vadTimeline.rebase(it)) }
                     }
                 } catch (ce: CancellationException) {
                     if (activeVad != null) {
                         val remaining = runCatching { activeVad?.flush().orEmpty() }.getOrDefault(emptyList())
-                        remaining.forEach { chunkChannel.trySend(it) }
+                        remaining.forEach { chunkChannel.trySend(vadTimeline.rebase(it)) }
                     }
                     throw ce
                 } catch (t: Throwable) {
@@ -837,7 +853,12 @@ class RecordingCoordinator(
                         dedupedText
                     }
 
-                    val correction = corrector.correct(fluentText)
+                    val initialCorrection = corrector.correct(fluentText)
+                    val correction = if (settings.enableFluencyCleanup) {
+                        SpeechFluencyCleaner.cleanPostCorrection(initialCorrection)
+                    } else {
+                        initialCorrection
+                    }
                     val offlineTrans = translationRouter.translateLive(
                         sourceText = correction.correctedText,
                         direction = settings.translationDirection,
@@ -875,6 +896,8 @@ class RecordingCoordinator(
     private suspend fun processSpeechChunk(
         sessionId: Long,
         chunk: VadSpeechChunk,
+        rawStartSampleIndex: Long = chunk.startSampleIndex,
+        rawSampleCount: Int = chunk.samples.size,
         hasPrependedOverlap: Boolean = false,
         previousText: String = "",
         asrEngine: OfflineAsrEngine,
@@ -914,7 +937,12 @@ class RecordingCoordinator(
             terms = activeTerms,
             enablePinyinFuzzy = settingsSnapshot.enablePinyinTermCorrection
         )
-        val correction = corrector.correct(fluentText)
+        val initialCorrection = corrector.correct(fluentText)
+        val correction = if (settingsSnapshot.enableFluencyCleanup) {
+            SpeechFluencyCleaner.cleanPostCorrection(initialCorrection)
+        } else {
+            initialCorrection
+        }
 
         val transOutcome = translationRouter.translateLive(
             sourceText = correction.correctedText,
@@ -923,8 +951,8 @@ class RecordingCoordinator(
             llmConfig = settingsSnapshot.llmConfig
         )
 
-        val startMs = (chunk.startSampleIndex * 1000L) / 16000L
-        val endMs = startMs + (chunk.samples.size * 1000L) / 16000L
+        val startMs = (rawStartSampleIndex * 1000L) / 16000L
+        val endMs = startMs + (rawSampleCount * 1000L) / 16000L
         val idx = segmentIndexCounter.getAndIncrement()
         val bookmarked = bookmarkNextFlag.getAndSet(false)
 

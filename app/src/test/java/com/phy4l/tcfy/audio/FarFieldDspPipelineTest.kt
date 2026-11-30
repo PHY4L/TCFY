@@ -176,4 +176,91 @@ class FarFieldDspPipelineTest {
         // dry(0.792 * 0.4) + wet(0.208 * 0.2) = 0.3168 + 0.0416 = 0.3584
         assertTrue("Expected high-SNR LIGHT output ~0.358 (preserving dry voice), got ${lightOut[0]}", abs(lightOut[0] - 0.3584f) < 0.01f)
     }
+
+    @Test
+    fun farFieldPauseExpanderMaintainsHighSpeechToPauseContrastForUltraSoftAudio() {
+        // Reproduces measured real classroom WAV levels: -70 dBFS noise floor, -56 dBFS speech
+        val dsp = FarFieldDspPipeline(
+            sampleRate = 16000,
+            initialConfig = AcousticPreset.SOFT_VOICE_ULTRA.config.copy(denoiseLevel = DenoiseLevel.OFF)
+        )
+        val frameSize = 320
+
+        // Prime room noise floor (-70 dBFS, 200Hz hum)
+        for (f in 0 until 25) {
+            val noise = FloatArray(frameSize) { i ->
+                0.00045f * sin(2.0 * PI * 200.0 * (f * frameSize + i) / 16000.0).toFloat()
+            }
+            dsp.processFloat(noise)
+        }
+
+        // Active ultra-soft speech (-56 dBFS, 1kHz) for 40 frames (800ms)
+        var speechOutDb = -90f
+        for (f in 0 until 40) {
+            val speech = FloatArray(frameSize) { i ->
+                0.0022f * sin(2.0 * PI * 1000.0 * (f * frameSize + i) / 16000.0).toFloat()
+            }
+            speechOutDb = FarFieldDspPipeline.computeRmsDbfs(dsp.processFloat(speech))
+        }
+
+        // Subsequent 500ms pause (25 frames at -70 dBFS): smooth downward expander must keep pause quiet
+        var pauseOutDb = 0f
+        for (f in 0 until 25) {
+            val pause = FloatArray(frameSize) { i ->
+                0.00045f * sin(2.0 * PI * 200.0 * (f * frameSize + i) / 16000.0).toFloat()
+            }
+            pauseOutDb = FarFieldDspPipeline.computeRmsDbfs(dsp.processFloat(pause))
+        }
+
+        val contrastDb = speechOutDb - pauseOutDb
+        assertTrue("Speech should be lifted well above -28 dBFS (got $speechOutDb)", speechOutDb > -28f)
+        assertTrue(
+            "Speech-to-pause contrast must stay >= 18 dB for clean Silero VAD breaks (speech=$speechOutDb, pause=$pauseOutDb, contrast=$contrastDb)",
+            contrastDb >= 18f
+        )
+    }
+
+    @Test
+    fun farFieldClarityEqLifts2300HzRelativeTo200HzMud() {
+        val dsp = FarFieldDspPipeline(
+            sampleRate = 16000,
+            initialConfig = AcousticPreset.SOFT_VOICE_ULTRA.config.copy(
+                denoiseLevel = DenoiseLevel.OFF,
+                maxGainDb = 26f
+            )
+        )
+        // Measure steady-state ratio with fixed small amplitude where AGC hits same ceiling or via direct tone comparison
+        val dspLow = FarFieldDspPipeline(
+            sampleRate = 16000,
+            initialConfig = FarFieldDspConfig(
+                highPassCutoffHz = 105f,
+                enableHighPass = true,
+                enableAgc = true,
+                targetRmsDbfs = -18f,
+                maxGainDb = 24f,
+                agcSilenceFloorDbfs = -72f,
+                denoiseLevel = DenoiseLevel.OFF
+            )
+        )
+        val dspHigh = FarFieldDspPipeline(
+            sampleRate = 16000,
+            initialConfig = FarFieldDspConfig(
+                highPassCutoffHz = 105f,
+                enableHighPass = true,
+                enableAgc = true,
+                targetRmsDbfs = -18f,
+                maxGainDb = 24f,
+                agcSilenceFloorDbfs = -72f,
+                denoiseLevel = DenoiseLevel.OFF
+            )
+        )
+        // Equal-amplitude single 100ms frame before AGC diverges much: 2300Hz must come out louder than 200Hz
+        val tone200 = FloatArray(1600) { i -> 0.05f * sin(2.0 * PI * 200.0 * i / 16000.0).toFloat() }
+        val tone2300 = FloatArray(1600) { i -> 0.05f * sin(2.0 * PI * 2300.0 * i / 16000.0).toFloat() }
+        val rms200 = FarFieldDspPipeline.computeRms(dspLow.processFloat(tone200).copyOfRange(800, 1600))
+        val rms2300 = FarFieldDspPipeline.computeRms(dspHigh.processFloat(tone2300).copyOfRange(800, 1600))
+        assertTrue("2.3kHz nasal/consonant clarity band should exceed 200Hz mud: rms2300=$rms2300 rms200=$rms200", rms2300 > rms200 * 1.45f)
+        // Ensure dsp instance compiles & resets cleanly
+        dsp.reset()
+    }
 }

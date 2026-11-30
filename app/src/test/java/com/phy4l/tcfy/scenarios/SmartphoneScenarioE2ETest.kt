@@ -715,6 +715,61 @@ class SmartphoneScenarioE2ETest {
         assertTrue(ModelCatalog.ASR_MODELS.size >= 5)
     }
 
+    // -------------------------------------------------------------------------
+    // Scenario 6: Real-lecture #3a calibration + VAD hot-reload timestamp continuity
+    //             + pre/post-glossary stutter cleanup with exact highlight offsets.
+    // -------------------------------------------------------------------------
+    @Test
+    fun scenario6_realLectureAutoTuneVadReloadTimelineAndPostGlossaryFluency() {
+        val sr = 16000
+        val timeline = com.phy4l.tcfy.audio.VadTimelineTracker()
+
+        // 1. Simulate 30s of recording before AUTO triggers a VAD hot-reload
+        repeat(1500) { timeline.onSamplesFed(320) } // 30s
+        val beforeReload = timeline.rebase(
+            com.phy4l.tcfy.asr.VadSpeechChunk(startSampleIndex = 20L * sr, samples = FloatArray(10 * sr))
+        )
+        assertEquals(20_000L, (beforeReload.startSampleIndex * 1000L) / sr)
+
+        // VAD reloads at 30s (internal counter resets to 0) -> rebased segment MUST start at 30s, not 0s!
+        timeline.onVadRecreated()
+        repeat(500) { timeline.onSamplesFed(320) } // +10s -> 40s
+        val afterReload = timeline.rebase(
+            com.phy4l.tcfy.asr.VadSpeechChunk(startSampleIndex = 0L, samples = FloatArray(8 * sr))
+        )
+        assertEquals(30_000L, (afterReload.startSampleIndex * 1000L) / sr)
+        assertTrue(afterReload.startSampleIndex > beforeReload.startSampleIndex)
+
+        // 2. Pre + post-glossary fluency cleanup collapses homophone stutters ("军一军医的" -> "均一的")
+        //    and bridged restarts ("结合就结合自有能" -> "结合自由能") while preserving exact highlight spans
+        val terms = listOf(
+            GlossaryTerm(
+                canonicalTerm = "均一",
+                translation = "homogeneous",
+                aliases = listOf("军一", "军医")
+            ),
+            GlossaryTerm(
+                canonicalTerm = "结合自由能",
+                translation = "binding free energy",
+                aliases = listOf("结合自有能")
+            )
+        )
+        val corrector = OfflineTermCorrector(terms, enablePinyinFuzzy = true)
+
+        val raw1 = "这个就是一开始这个溶液也是那个军一军医的。然后这个这个"
+        val pre1 = com.phy4l.tcfy.audio.SpeechFluencyCleaner.clean(raw1)
+        val corr1Final = com.phy4l.tcfy.audio.SpeechFluencyCleaner.cleanPostCorrection(corrector.correct(pre1))
+        assertEquals("这个就是一开始这个溶液也是那个均一的。然后这个", corr1Final.correctedText)
+        assertTrue(corr1Final.spans.isNotEmpty())
+        val span1 = corr1Final.spans.first()
+        assertEquals("均一", corr1Final.correctedText.substring(span1.startIndex, span1.endIndex))
+
+        val raw2 = "我们去估算一下它的结合就结合自有能有多大"
+        val pre2 = com.phy4l.tcfy.audio.SpeechFluencyCleaner.clean(raw2)
+        val corr2 = corrector.correct(pre2)
+        assertEquals("我们去估算一下它的结合自由能有多大", corr2.correctedText)
+    }
+
     private fun chatOkResponse(content: String): MockResponse {
         val escaped = content
             .replace("\\", "\\\\")

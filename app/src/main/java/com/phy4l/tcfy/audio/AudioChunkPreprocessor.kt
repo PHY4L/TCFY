@@ -81,6 +81,23 @@ object AudioChunkPreprocessor {
             }
         }
 
+        // Check leaked 1-char CJK seam syllable when immediately followed by a clause starter or comma
+        // (e.g. "...连出来。" + "出然后下一个..." -> "然后下一个...", "...当然说。" + "说到的..." -> "到的...")
+        val tailWindow = prevClean.takeLast(2)
+        val firstCurrChar = curr.first()
+        if (tailWindow.contains(firstCurrChar) &&
+            firstCurrChar.code in 0x4E00..0x9FFF &&
+            curr.length >= 3
+        ) {
+            val rest = curr.substring(1)
+            val startsClauseOrPause = rest.first() in setOf(',', '，', '、', ' ') ||
+                SEAM_CLAUSE_STARTERS.any { rest.startsWith(it) }
+            if (startsClauseOrPause) {
+                val trimmed = rest.trimStart(' ', ',', '，', '、')
+                if (trimmed.isNotEmpty()) return trimmed
+            }
+        }
+
         // Check English word-level overlap (1..3 words)
         val prevWords = prevClean.split(Regex("\\s+")).filter { it.isNotEmpty() }
         val currWords = curr.split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -93,6 +110,59 @@ object AudioChunkPreprocessor {
             }
         }
         return curr
+    }
+
+    private val SEAM_CLAUSE_STARTERS = listOf(
+        "然后", "所以", "但是", "因为", "这个", "那个", "就是", "我们", "大家",
+        "如果", "那么", "而且", "并且", "或者", "另外", "还有", "其实", "当然"
+    )
+}
+
+/**
+ * Tracks cumulative audio timeline offsets across Silero VAD hot-reloads during live recording.
+ *
+ * Whenever [SherpaSileroVadEngine] is recreated mid-session (e.g. AUTO acoustic calibration at
+ * 30s/90s/180s or manual preset switches), sherpa-onnx resets its internal segment sample counter
+ * to 0. Rebasing every emitted [VadSpeechChunk] with [vadEpochBaseSample] guarantees monotonically
+ * accurate timestamps matching the recorded WAV timeline.
+ */
+class VadTimelineTracker {
+    private var totalSamplesFed: Long = 0L
+    private var vadEpochBaseSample: Long = 0L
+
+    val currentTimelineSamples: Long
+        get() = totalSamplesFed
+
+    fun reset() {
+        totalSamplesFed = 0L
+        vadEpochBaseSample = 0L
+    }
+
+    /**
+     * Records [sampleCount] audio samples accepted into the active VAD instance.
+     */
+    fun onSamplesFed(sampleCount: Int) {
+        if (sampleCount > 0) {
+            totalSamplesFed += sampleCount.toLong()
+        }
+    }
+
+    /**
+     * Advances the VAD epoch base offset to the current cumulative sample position.
+     * Must be called AFTER flushing/rebasing any remaining segments from the old VAD instance
+     * and BEFORE feeding samples to the newly constructed VAD instance.
+     */
+    fun onVadRecreated() {
+        vadEpochBaseSample = totalSamplesFed
+    }
+
+    /**
+     * Converts a chunk's epoch-local [VadSpeechChunk.startSampleIndex] into the session-global
+     * WAV sample timeline.
+     */
+    fun rebase(chunk: VadSpeechChunk): VadSpeechChunk {
+        val localStart = chunk.startSampleIndex.coerceAtLeast(0L)
+        return chunk.copy(startSampleIndex = vadEpochBaseSample + localStart)
     }
 }
 

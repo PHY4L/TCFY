@@ -61,6 +61,7 @@ class AppSettingsRepository(private val context: Context) {
         val AUDIO_SOURCE = stringPreferencesKey("audio_source")
         val DENOISE_LEVEL = stringPreferencesKey("denoise_level")
         val ENABLE_HPF = booleanPreferencesKey("enable_hpf")
+        val HIGH_PASS_CUTOFF_HZ = floatPreferencesKey("high_pass_cutoff_hz")
         val ENABLE_AGC = booleanPreferencesKey("enable_agc")
         val MAX_GAIN_DB = floatPreferencesKey("max_gain_db")
         val AGC_SILENCE_FLOOR = floatPreferencesKey("agc_silence_floor")
@@ -97,7 +98,7 @@ class AppSettingsRepository(private val context: Context) {
         val defaultDsp = basePreset.config
 
         val dsp = FarFieldDspConfig(
-            highPassCutoffHz = defaultDsp.highPassCutoffHz,
+            highPassCutoffHz = prefs[Keys.HIGH_PASS_CUTOFF_HZ] ?: defaultDsp.highPassCutoffHz,
             enableHighPass = prefs[Keys.ENABLE_HPF] ?: defaultDsp.enableHighPass,
             enableAgc = prefs[Keys.ENABLE_AGC] ?: defaultDsp.enableAgc,
             targetRmsDbfs = defaultDsp.targetRmsDbfs,
@@ -160,6 +161,7 @@ class AppSettingsRepository(private val context: Context) {
             p[Keys.AUDIO_SOURCE] = c.audioSourceMode.name
             p[Keys.DENOISE_LEVEL] = c.denoiseLevel.name
             p[Keys.ENABLE_HPF] = c.enableHighPass
+            p[Keys.HIGH_PASS_CUTOFF_HZ] = c.highPassCutoffHz
             p[Keys.ENABLE_AGC] = c.enableAgc
             p[Keys.MAX_GAIN_DB] = c.maxGainDb
             p[Keys.AGC_SILENCE_FLOOR] = c.agcSilenceFloorDbfs
@@ -176,6 +178,7 @@ class AppSettingsRepository(private val context: Context) {
             p[Keys.AUDIO_SOURCE] = dsp.audioSourceMode.name
             p[Keys.DENOISE_LEVEL] = dsp.denoiseLevel.name
             p[Keys.ENABLE_HPF] = dsp.enableHighPass
+            p[Keys.HIGH_PASS_CUTOFF_HZ] = dsp.highPassCutoffHz
             p[Keys.ENABLE_AGC] = dsp.enableAgc
             p[Keys.MAX_GAIN_DB] = dsp.maxGainDb
             p[Keys.AGC_SILENCE_FLOOR] = dsp.agcSilenceFloorDbfs

@@ -66,5 +66,39 @@ class AudioChunkPreprocessorTest {
                 "Newton method converges quadratically near the root"
             )
         )
+        // 1-char leaked seam syllable right before a clause starter on forced-split boundary
+        assertEquals(
+            "然后下一个是他们这个技术",
+            AudioChunkPreprocessor.deduplicateBoundaryOverlap(
+                "再给它连出来。",
+                "出然后下一个是他们这个技术"
+            )
+        )
+    }
+
+    @Test
+    fun vadTimelineTrackerPreservesMonotonicTimestampsAcrossMultipleHotReloads() {
+        val tracker = VadTimelineTracker()
+        val sr = 16000
+
+        // Epoch 0: 0s..30s (e.g. AUTO preset initial 30s before first calibration)
+        repeat(1500) { tracker.onSamplesFed(320) } // 30.0s = 480,000 samples
+        val segAt20s = tracker.rebase(VadSpeechChunk(startSampleIndex = 20L * sr, samples = FloatArray(10 * sr)))
+        assertEquals(20_000L, (segAt20s.startSampleIndex * 1000L) / sr)
+
+        // First VAD hot-reload at 30s (SherpaSileroVadEngine resets internal sample counter to 0)
+        tracker.onVadRecreated()
+        repeat(3000) { tracker.onSamplesFed(320) } // +60.0s -> now at 90.0s
+        val segAfterReload1 = tracker.rebase(VadSpeechChunk(startSampleIndex = 0L, samples = FloatArray(12 * sr)))
+        assertEquals(30_000L, (segAfterReload1.startSampleIndex * 1000L) / sr)
+        val segAt78s = tracker.rebase(VadSpeechChunk(startSampleIndex = 48L * sr, samples = FloatArray(12 * sr)))
+        assertEquals(78_000L, (segAt78s.startSampleIndex * 1000L) / sr)
+
+        // Second VAD hot-reload at 90s
+        tracker.onVadRecreated()
+        repeat(500) { tracker.onSamplesFed(320) } // +10.0s -> now at 100.0s
+        val segAfterReload2 = tracker.rebase(VadSpeechChunk(startSampleIndex = 2L * sr, samples = FloatArray(8 * sr)))
+        assertEquals(92_000L, (segAfterReload2.startSampleIndex * 1000L) / sr)
+        assertTrue(segAfterReload2.startSampleIndex > segAt78s.startSampleIndex)
     }
 }

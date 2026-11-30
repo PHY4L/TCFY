@@ -20,8 +20,34 @@ class LiveAcousticAutoTunerTest {
         assertNotNull(decision)
         assertEquals(DiagnosedAcousticScene.ULTRA_SOFT_FAR_FIELD, decision!!.scene)
         assertTrue("Expected maxGainDb >= 36 dB, got ${decision.recommendedConfig.maxGainDb}", decision.recommendedConfig.maxGainDb >= 36f)
-        assertTrue("Expected sensitive VAD <= 0.18, got ${decision.recommendedConfig.vadThreshold}", decision.recommendedConfig.vadThreshold <= 0.18f)
+        assertTrue("Expected calibrated post-AGC VAD <= 0.24, got ${decision.recommendedConfig.vadThreshold}", decision.recommendedConfig.vadThreshold <= 0.24f)
+        assertEquals(105f, decision.recommendedConfig.highPassCutoffHz, 0.1f)
         assertTrue(decision.needsVadRebuild)
+    }
+
+    @Test
+    fun diagnosesUltraSoftWithSevereForcedSplitsAndTightensVadToRecoverPauses() {
+        // Reproduces real classroom sample (lecture_20261128_085154_778): p90 ~ -56 dBFS, floor ~ -70 dBFS, 90% forced splits
+        val tuner = LiveAcousticAutoTuner()
+        repeat(80) { i ->
+            val level = if (i % 2 == 0) -56f else -70f
+            tuner.recordFrame(inputDbfs = level, noiseFloorDbfs = -70f, clipRatio = 0f, isSpeech = i % 2 == 0)
+        }
+        repeat(5) {
+            tuner.recordAsrChunk(
+                durationSec = 10.0f,
+                wasForcedSplit = true,
+                acceptedText = "然后我们可以看到这个蛋白质结构预测在这个方向上面是非常重要的"
+            )
+        }
+        val decision = tuner.evaluateAndTune(AcousticPreset.SOFT_VOICE_ULTRA.config, minFrames = 40)
+        assertNotNull(decision)
+        assertEquals(DiagnosedAcousticScene.ULTRA_SOFT_FAR_FIELD, decision!!.scene)
+        assertTrue(
+            "When ultra-soft audio suffers continuous forced splits, VAD should tighten >= 0.28 (got ${decision.recommendedConfig.vadThreshold})",
+            decision.recommendedConfig.vadThreshold >= 0.28f
+        )
+        assertTrue(decision.recommendedConfig.vadMinSilenceSec <= 0.45f)
     }
 
     @Test

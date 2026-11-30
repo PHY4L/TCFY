@@ -135,3 +135,20 @@
   - 新增 `MirrorLatencySelector` 在下载前并发发送轻量化 HTTP `HEAD`/1-byte `Range GET` 测速多组 HF 与 GitHub 加速镜像，按延迟从低到高排序并在失败时逐级降级。
 - **约束与影响**：不删除已有 `ModelType` 与 `AppSettingsRepository` 键名，老用户默认沿用 `sensevoice_small_int8` 且无损兼容。
 
+---
+
+## ADR-012：真机远场样本定量声学校准与 VAD 热重建时间轴叠加（2026-11-30）
+
+- **状态**：生效中
+- **背景**：实测真机远场课堂录音（`lecture_20261128_085154_778`，底噪 `-70 dBFS`、人声 p90 `-56.8 dBFS`）与诊断报告暴露出三类根因问题：
+  1. 实测 1.2–4 kHz 频段信噪比高达 `+13.4~13.8 dB`，但电平比 300–600 Hz 低 `19~23 dB`，且 0–160 Hz 充斥低频轰鸣（SNR 仅 `+2.7~7.6 dB`），导致前后鼻音与清辅音在 Mel 特征中被掩蔽；
+  2. 高增益 AGC（`+38 dB`）已在送入 VAD 前将语音抬至 `-18 dBFS`，此时停顿期底噪也被放大至 `-35 dBFS`，配合过低 VAD 门限（`0.16`）导致 >90% 语段触发 10s 强制腰斩；同时 GTCRN 前置预增益未做时间平滑；
+  3. 每次 `AUTO` 自动调参或手动切换预设触发 `SherpaSileroVadEngine` 热重建时，sherpa-onnx 内部采样计数器归零，导致历史记录中间语句时间戳跳回 `00:00` 起算。
+- **决策**：
+  - 远场高增益路径升级为「105 Hz HPF → 远场清晰度均衡（200 Hz `-2.0 dB` + 2.3 kHz `+3.8 dB`）→ 时间平滑 GTCRN 预增益 → 自适应 AGC + `-7.5 dB` 停顿平滑向下扩展器」，将语音/停顿对比度从 `16 dB` 提升至 `24 dB`；
+  - 校准 AGC 后 `SOFT_VOICE_ULTRA` VAD 门限至 `0.22`，并在 `LiveAcousticAutoTuner` 增加连续强制切分自恢复（`forcedSplitRate >= 0.45` 时收紧至 `0.30`），同时持久化 `highPassCutoffHz`；
+  - 引入纯 JVM `VadTimelineTracker`，在 `RecordingCoordinator` 每次 VAD 热重建前先 flush + rebase 旧段再推进 epoch 基准偏移，且仅当 VAD 参数实际变化时才重建 VAD；实时入库统一使用未拼接的原始分句时间戳；
+  - 升级 `SpeechFluencyCleaner` 覆盖真实单音节/桥接/句中重说，并在术语纠错后执行二次去重以消除同音误识别合并后的重叠词（如「军一军医」→「均一均一」→「均一」）。
+- **约束与影响**：任何新增的 VAD 热重建或 `reset()` 路径都必须通过 `VadTimelineTracker` 维护累计采样偏移，严禁直接将局部 `segment.start` 写入数据库。
+
+

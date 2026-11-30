@@ -78,12 +78,37 @@ class FarFieldDspPipeline(
     private var presY1 = 0f
     private var presY2 = 0f
 
+    // Far-Field Clarity Biquad 1: 200 Hz gentle low-mud cut (-2.0 dB, Q=1.0)
+    private var ffMudB0 = 1f
+    private var ffMudB1 = 0f
+    private var ffMudB2 = 0f
+    private var ffMudA1 = 0f
+    private var ffMudA2 = 0f
+    private var ffMudX1 = 0f
+    private var ffMudX2 = 0f
+    private var ffMudY1 = 0f
+    private var ffMudY2 = 0f
+
+    // Far-Field Clarity Biquad 2: 2300 Hz nasal/consonant F2-F3 lift (+3.8 dB, Q=0.85)
+    // Compensates real classroom 3-10m distance high-frequency roll-off without boosting 6-8 kHz hiss.
+    private var ffPresB0 = 1f
+    private var ffPresB1 = 0f
+    private var ffPresB2 = 0f
+    private var ffPresA1 = 0f
+    private var ffPresA2 = 0f
+    private var ffPresX1 = 0f
+    private var ffPresX2 = 0f
+    private var ffPresY1 = 0f
+    private var ffPresY2 = 0f
+
     // DC blocker state
     private var dcPrevX = 0f
     private var dcPrevY = 0f
 
-    // Adaptive AGC & noise-floor tracker state
+    // Adaptive AGC, smooth pause expander, smoothed GTCRN pre-gain & noise-floor tracker state
     private var currentGainLinear = 1.0f
+    private var pauseAttenLinear = 1.0f
+    private var gtcrnPreGainDbState = 0f
     private var noiseFloorDbfsState = (initialConfig.agcSilenceFloorDbfs - 4f).coerceIn(-78f, -42f)
     private var processedFrames = 0
 
@@ -110,6 +135,7 @@ class FarFieldDspPipeline(
     init {
         recomputeHighPassCoefficients(initialConfig.highPassCutoffHz)
         recomputePaEqCoefficients()
+        recomputeFarFieldClarityCoefficients()
     }
 
     fun updateConfig(newConfig: FarFieldDspConfig) {
@@ -128,8 +154,12 @@ class FarFieldDspPipeline(
         hpfX1 = 0f; hpfX2 = 0f; hpfY1 = 0f; hpfY2 = 0f
         mudX1 = 0f; mudX2 = 0f; mudY1 = 0f; mudY2 = 0f
         presX1 = 0f; presX2 = 0f; presY1 = 0f; presY2 = 0f
+        ffMudX1 = 0f; ffMudX2 = 0f; ffMudY1 = 0f; ffMudY2 = 0f
+        ffPresX1 = 0f; ffPresX2 = 0f; ffPresY1 = 0f; ffPresY2 = 0f
         dcPrevX = 0f; dcPrevY = 0f
         currentGainLinear = 1.0f
+        pauseAttenLinear = 1.0f
+        gtcrnPreGainDbState = 0f
         noiseFloorDbfsState = (config.agcSilenceFloorDbfs - 4f).coerceIn(-78f, -42f)
         processedFrames = 0
         lastInputDbfs = -90f
@@ -184,7 +214,9 @@ class FarFieldDspPipeline(
             input.copyInto(out)
         }
 
-        // Stage 1.5: PA / Loudspeaker Anti-Resonance EQ (de-mud 280 Hz + presence 2.6 kHz)
+        // Stage 1.5: Acoustic-scene EQ
+        // - PA mode: 280 Hz boxiness cut + 2.6 kHz presence boost
+        // - Far-field high-gain mode: 200 Hz room-mud trim + 2.3 kHz F2/F3 nasal & consonant lift
         if (cfg.paAntiResonance) {
             for (i in out.indices) {
                 val x = out[i]
@@ -198,25 +230,44 @@ class FarFieldDspPipeline(
 
                 out[i] = p
             }
+        } else if (cfg.enableAgc && cfg.maxGainDb >= 24f) {
+            for (i in out.indices) {
+                val x = out[i]
+                val m = ffMudB0 * x + ffMudB1 * ffMudX1 + ffMudB2 * ffMudX2 - ffMudA1 * ffMudY1 - ffMudA2 * ffMudY2
+                ffMudX2 = ffMudX1; ffMudX1 = x
+                ffMudY2 = ffMudY1; ffMudY1 = m
+
+                val p = ffPresB0 * m + ffPresB1 * ffPresX1 + ffPresB2 * ffPresX2 - ffPresA1 * ffPresY1 - ffPresA2 * ffPresY2
+                ffPresX2 = ffPresX1; ffPresX1 = m
+                ffPresY2 = ffPresY1; ffPresY1 = p
+
+                out[i] = p
+            }
         }
 
-        // Track adaptive room noise floor on HPF-cleaned audio (ignoring dead-zero frames)
+        // Track adaptive room noise floor on HPF/EQ-cleaned audio (ignoring dead-zero frames)
         val preEnhancerRms = computeRms(out)
         val preEnhancerDbfs = linearToDbfs(preEnhancerRms)
         updateNoiseFloor(preEnhancerDbfs, cfg.agcSilenceFloorDbfs)
 
-        // Stage 2: Optional neural speech enhancement (GTCRN) with soft-voice pre-leveling
+        // Stage 2: Optional neural speech enhancement (GTCRN) with temporally smoothed pre-leveling
         val enhancer = speechEnhancer
         val configuredWetMix = cfg.denoiseLevel.wetMix
         if (enhancer != null && configuredWetMix > 0.01f) {
-            // Bring very soft voices (<-34 dBFS) into GTCRN's effective dynamic range so GTCRN
-            // does not misclassify quiet speech below -50 dBFS as noise and suppress it!
-            val preGainDb = if (preEnhancerDbfs in -76f..-34f) {
-                (-24f - preEnhancerDbfs).coerceIn(0f, min(26f, cfg.maxGainDb))
+            // Smoothly bring soft voices (<-34 dBFS) into GTCRN's effective dynamic range so GTCRN
+            // neither swallows <-50 dBFS speech nor suffers per-frame STFT gain-step discontinuities.
+            val targetPreGainDb = if (preEnhancerDbfs in -76f..-34f) {
+                (-24f - preEnhancerDbfs).coerceIn(0f, min(30f, cfg.maxGainDb))
             } else {
                 0f
             }
-            val preGainLin = if (preGainDb > 0.5f) dbToLinear(preGainDb) else 1f
+            if (processedFrames == 0) {
+                gtcrnPreGainDbState = targetPreGainDb
+            } else {
+                val preSmooth = if (targetPreGainDb < gtcrnPreGainDbState) 0.30f else 0.08f
+                gtcrnPreGainDbState += preSmooth * (targetPreGainDb - gtcrnPreGainDbState)
+            }
+            val preGainLin = if (gtcrnPreGainDbState > 0.5f) dbToLinear(gtcrnPreGainDbState) else 1f
             val enhancerInput = if (preGainLin > 1.01f) {
                 FloatArray(out.size) { i -> softLimit(out[i] * preGainLin) }
             } else {
@@ -244,15 +295,18 @@ class FarFieldDspPipeline(
             }
         }
 
-        // Stage 3: Adaptive Noise-Floor Speech-Preserving AGC
+        // Stage 3: Adaptive Noise-Floor Speech-Preserving AGC + Smooth Pause Downward Expander
         if (cfg.enableAgc) {
             val frameRms = computeRms(out)
             val frameDbfs = linearToDbfs(frameRms)
             val maxGainLinear = dbToLinear(cfg.maxGainDb.coerceIn(0f, 42f))
             val targetRmsLinear = dbToLinear(cfg.targetRmsDbfs)
+            val isHighGainFarField = cfg.maxGainDb >= 24f && !cfg.paAntiResonance
 
-            // Adaptive gate: lifts voices even below -50 dBFS whenever they rise above room floor
-            val dynamicGateDbfs = max(cfg.agcSilenceFloorDbfs, noiseFloorDbfsState + 3.0f).coerceAtMost(-38f)
+            // Adaptive gate: lifts voices even below -50 dBFS whenever they rise above room floor,
+            // with slightly cleaner margin (+4.0 dB) in high-gain modes so pause hum stays suppressed.
+            val gateMarginDb = if (isHighGainFarField) 4.0f else 3.0f
+            val dynamicGateDbfs = max(cfg.agcSilenceFloorDbfs, noiseFloorDbfsState + gateMarginDb).coerceAtMost(-38f)
 
             if (frameDbfs > dynamicGateDbfs) {
                 val desiredGain = (targetRmsLinear / max(frameRms, 1e-6f)).coerceIn(0.45f, maxGainLinear)
@@ -262,22 +316,34 @@ class FarFieldDspPipeline(
                     else -> 0.10f
                 }
                 currentGainLinear += smoothing * (desiredGain - currentGainLinear)
+                // Fast onset release so opening plosives/consonants are never clipped
+                pauseAttenLinear += 0.55f * (1.0f - pauseAttenLinear)
             } else {
                 // Gently relax extreme gain toward moderate standby baseline during long silence
                 val idleCapDb = min(cfg.maxGainDb, if (cfg.maxGainDb >= 34f) 16f else 10f)
                 val idleTarget = min(currentGainLinear, dbToLinear(idleCapDb))
                 currentGainLinear += 0.02f * (idleTarget - currentGainLinear)
+                if (isHighGainFarField) {
+                    // Smooth -7.5 dB downward expansion during pauses preserves +22-24 dB speech/pause
+                    // contrast so Silero VAD detects natural sentence pauses instead of forced 10s chops.
+                    val pauseTargetLin = 0.42f
+                    pauseAttenLinear += 0.18f * (pauseTargetLin - pauseAttenLinear)
+                } else {
+                    pauseAttenLinear = 1.0f
+                }
             }
+
+            val effectiveGainLinear = currentGainLinear * pauseAttenLinear
 
             // Stage 4: Apply gain + optional PA soft-knee compressor + soft tanh limiter
             for (i in out.indices) {
-                var sample = out[i] * currentGainLinear
+                var sample = out[i] * effectiveGainLinear
                 if (cfg.paAntiResonance) {
                     sample = softKneeCompress(sample)
                 }
                 out[i] = softLimit(sample)
             }
-            lastGainDb = linearToDb(currentGainLinear)
+            lastGainDb = linearToDb(effectiveGainLinear)
         } else {
             for (i in out.indices) {
                 var sample = out[i]
@@ -334,6 +400,16 @@ class FarFieldDspPipeline(
         // Peaking EQ 2: 2600 Hz, +2.2 dB, Q = 1.1 (boost consonant clarity through room reverb)
         val pres = computePeakingBiquad(freqHz = 2600.0, gainDb = 2.2, q = 1.1)
         presB0 = pres[0]; presB1 = pres[1]; presB2 = pres[2]; presA1 = pres[3]; presA2 = pres[4]
+    }
+
+    private fun recomputeFarFieldClarityCoefficients() {
+        // Peaking EQ 1: 200 Hz, -2.0 dB, Q = 1.0 (trim classroom reverberant low-mid mud)
+        val mud = computePeakingBiquad(freqHz = 200.0, gainDb = -2.0, q = 1.0)
+        ffMudB0 = mud[0]; ffMudB1 = mud[1]; ffMudB2 = mud[2]; ffMudA1 = mud[3]; ffMudA2 = mud[4]
+
+        // Peaking EQ 2: 2300 Hz, +3.8 dB, Q = 0.85 (restore far-field F2/F3 nasal & consonant roll-off)
+        val pres = computePeakingBiquad(freqHz = 2300.0, gainDb = 3.8, q = 0.85)
+        ffPresB0 = pres[0]; ffPresB1 = pres[1]; ffPresB2 = pres[2]; ffPresA1 = pres[3]; ffPresA2 = pres[4]
     }
 
     private fun computePeakingBiquad(freqHz: Double, gainDb: Double, q: Double): FloatArray {
