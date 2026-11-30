@@ -8,6 +8,12 @@ package com.phy4l.tcfy.glossary
  * 2. CJK phonetic homophone correction for domain terms (>=3 chars, high similarity threshold).
  * 3. English/Latin fuzzy edit-distance correction for technical vocabulary (>=6 chars).
  *
+ * Language-aware replacement:
+ * - In English-dominant utterances (or when matching a Latin phrase inside English prose),
+ *   never replaces an English term with a Chinese canonicalTerm when an English translation
+ *   side exists on that GlossaryTerm; instead outputs the English form and records the Chinese
+ *   form in TermCorrectionSpan.translation so both source & translation highlight in sync.
+ *
  * Tracks every replacement span so the UI can highlight auto-corrected terms and allow 1-tap undo.
  */
 class OfflineTermCorrector(
@@ -34,25 +40,42 @@ class OfflineTermCorrector(
         for (t in terms) {
             val canonical = t.canonicalTerm.trim()
             if (canonical.isEmpty()) continue
+            val trans = t.translation.trim()
 
             // Lock canonical term intact so sub-aliases (e.g. "CRISPR" / "Cas9" inside "CRISPR-Cas9")
             // never split or double-expand an already-correct canonical term.
             rules.add(
                 AliasRule(
                     alias = canonical,
-                    isLatinWord = canonical.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == ' ' },
+                    isLatinWord = isLatinPhrase(canonical),
                     term = t,
                     isCanonicalLock = true
                 )
             )
 
+            // Also index Latin translation as a matchable phrase so English lectures match even when
+            // a pack stored Chinese in canonicalTerm and English in translation!
+            if (trans.isNotEmpty() && !trans.equals(canonical, ignoreCase = true) && isLatinPhrase(trans)) {
+                rules.add(
+                    AliasRule(
+                        alias = trans,
+                        isLatinWord = true,
+                        term = t,
+                        isCanonicalLock = true
+                    )
+                )
+            }
+
             for (rawAlias in t.aliases) {
                 val alias = rawAlias.trim()
-                if (alias.isNotEmpty() && !alias.equals(canonical, ignoreCase = true)) {
+                if (alias.isNotEmpty() &&
+                    !alias.equals(canonical, ignoreCase = true) &&
+                    !alias.equals(trans, ignoreCase = true)
+                ) {
                     rules.add(
                         AliasRule(
                             alias = alias,
-                            isLatinWord = alias.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == ' ' },
+                            isLatinWord = isLatinPhrase(alias),
                             term = t,
                             isCanonicalLock = false
                         )
@@ -64,16 +87,18 @@ class OfflineTermCorrector(
             if (PhoneticUtils.isPureCjk(canonical) && canonical.length >= 3) {
                 cjkCandidates.add(canonical to t)
             }
-            val trans = t.translation.trim()
             if (PhoneticUtils.isPureCjk(trans) && trans.length >= 3 && trans != canonical) {
                 // If user defined English canonical "Hamiltonian" + translation "哈密顿量",
                 // also correct Chinese homophone "哈密顿良" -> "哈密顿量"!
                 cjkCandidates.add(trans to t.copy(canonicalTerm = trans, translation = canonical))
             }
 
-            // Collect single-word technical Latin terms >= 6 chars
+            // Collect single-word technical Latin terms >= 6 chars (from canonical OR Latin translation)
             if (canonical.length >= 6 && canonical.none { PhoneticUtils.isCjkChar(it) || it.isWhitespace() }) {
                 latinCandidates.add(PhoneticUtils.normalizeLatin(canonical) to t)
+            }
+            if (trans.length >= 6 && trans != canonical && trans.none { PhoneticUtils.isCjkChar(it) || it.isWhitespace() }) {
+                latinCandidates.add(PhoneticUtils.normalizeLatin(trans) to t)
             }
         }
 
@@ -91,11 +116,12 @@ class OfflineTermCorrector(
             return CorrectionResult(rawText, rawText, emptyList())
         }
 
+        val sentenceIsEnglish = isEnglishDominant(rawText)
         var currentText = rawText
         val allSpans = mutableListOf<TermCorrectionSpan>()
 
-        // Pass 1: Exact / alias replacement
-        val (afterAlias, aliasSpans) = applyAliasPass(currentText)
+        // Pass 1: Exact / alias replacement (language-aware so English sentences keep English terms)
+        val (afterAlias, aliasSpans) = applyAliasPass(currentText, sentenceIsEnglish)
         currentText = afterAlias
         allSpans.addAll(aliasSpans)
 
@@ -108,7 +134,7 @@ class OfflineTermCorrector(
 
         // Pass 3: English fuzzy edit-distance correction
         if (enableEnglishFuzzy && latinTerms.isNotEmpty()) {
-            val (afterLatin, latinSpans) = applyLatinFuzzyPass(currentText, allSpans)
+            val (afterLatin, latinSpans) = applyLatinFuzzyPass(currentText, allSpans, sentenceIsEnglish)
             currentText = afterLatin
             allSpans.addAll(latinSpans)
         }
@@ -120,7 +146,36 @@ class OfflineTermCorrector(
         )
     }
 
-    private fun applyAliasPass(text: String): Pair<String, List<TermCorrectionSpan>> {
+    /**
+     * Resolves (replacementTextInSource, pairedTranslationForHighlight) while preserving the
+     * source utterance's language in English-dominant speech.
+     */
+    private fun resolveDirectionalReplacement(
+        term: GlossaryTerm,
+        matchedIsLatin: Boolean,
+        sentenceIsEnglish: Boolean
+    ): Pair<String, String> {
+        val canon = term.canonicalTerm.trim()
+        val trans = term.translation.trim()
+        val canonHasCjk = PhoneticUtils.containsCjk(canon)
+        val transHasCjk = PhoneticUtils.containsCjk(trans)
+
+        // In English lectures (or when matching a Latin phrase in English prose),
+        // always keep the English/Latin form in source and map Chinese into span.translation.
+        if (sentenceIsEnglish || (matchedIsLatin && canonHasCjk && trans.isNotEmpty() && !transHasCjk)) {
+            return when {
+                !canonHasCjk -> canon to trans
+                trans.isNotEmpty() && !transHasCjk -> trans to canon
+                else -> canon to trans
+            }
+        }
+        return canon to trans
+    }
+
+    private fun applyAliasPass(
+        text: String,
+        sentenceIsEnglish: Boolean
+    ): Pair<String, List<TermCorrectionSpan>> {
         if (aliasRules.isEmpty()) return text to emptyList()
 
         val result = StringBuilder()
@@ -146,17 +201,27 @@ class OfflineTermCorrector(
             if (matched != null) {
                 val orig = text.substring(i, i + matched.alias.length)
                 val startOut = result.length
-                val replacement = matched.term.canonicalTerm
+                val (replacement, pairedTrans) = resolveDirectionalReplacement(
+                    term = matched.term,
+                    matchedIsLatin = matched.isLatinWord,
+                    sentenceIsEnglish = sentenceIsEnglish
+                )
                 result.append(replacement)
-                if (!matched.isCanonicalLock || orig != replacement) {
+
+                // Emit a highlight span whenever text was corrected OR an English canonical/term
+                // with a paired translation was recognized in an English lecture so source & translation highlight together.
+                val shouldRecordSpan = !matched.isCanonicalLock ||
+                    orig != replacement ||
+                    (sentenceIsEnglish && matched.isLatinWord && pairedTrans.isNotEmpty())
+                if (shouldRecordSpan) {
                     spans.add(
                         TermCorrectionSpan(
                             startIndex = startOut,
                             endIndex = result.length,
                             originalText = orig,
                             correctedText = replacement,
-                            translation = matched.term.translation,
-                            matchReason = "alias"
+                            translation = pairedTrans,
+                            matchReason = if (orig == replacement) "term_match" else "alias"
                         )
                     )
                 }
@@ -245,7 +310,8 @@ class OfflineTermCorrector(
 
     private fun applyLatinFuzzyPass(
         text: String,
-        existingSpans: MutableList<TermCorrectionSpan>
+        existingSpans: MutableList<TermCorrectionSpan>,
+        sentenceIsEnglish: Boolean
     ): Pair<String, List<TermCorrectionSpan>> {
         val wordRegex = Regex("[A-Za-z][A-Za-z0-9\\-']{5,}")
         val matches = wordRegex.findAll(text).toList()
@@ -274,9 +340,14 @@ class OfflineTermCorrector(
             var bestDist = Int.MAX_VALUE
             for (candidate in latinTerms) {
                 val targetNorm = candidate.first
+                val (preferredEnglish, _) = resolveDirectionalReplacement(
+                    term = candidate.second,
+                    matchedIsLatin = true,
+                    sentenceIsEnglish = true
+                )
                 if (normalizedWord == targetNorm) {
                     // Exact spelling (or differs only by casing/diacritics)
-                    if (word != candidate.second.canonicalTerm) {
+                    if (word != preferredEnglish) {
                         bestMatch = candidate
                         bestDist = 0
                     } else {
@@ -298,7 +369,11 @@ class OfflineTermCorrector(
             if (bestMatch != null) {
                 result.append(text, cursor, start)
                 val outStart = result.length
-                val replacement = bestMatch.second.canonicalTerm
+                val (replacement, pairedTrans) = resolveDirectionalReplacement(
+                    term = bestMatch.second,
+                    matchedIsLatin = true,
+                    sentenceIsEnglish = sentenceIsEnglish || true
+                )
                 result.append(replacement)
                 val lengthDiff = replacement.length - word.length
 
@@ -319,7 +394,7 @@ class OfflineTermCorrector(
                         endIndex = result.length,
                         originalText = word,
                         correctedText = replacement,
-                        translation = bestMatch.second.translation,
+                        translation = pairedTrans,
                         matchReason = "fuzzy_en"
                     )
                 )
@@ -339,4 +414,16 @@ class OfflineTermCorrector(
 
     private fun isLatinWordChar(ch: Char): Boolean =
         ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-'
+
+    companion object {
+        fun isLatinPhrase(text: String): Boolean =
+            text.isNotEmpty() && text.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == ' ' } &&
+                text.none { PhoneticUtils.isCjkChar(it) }
+
+        fun isEnglishDominant(text: String): Boolean {
+            val cjkCount = text.count { PhoneticUtils.isCjkChar(it) }
+            val latinCount = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+            return latinCount >= 4 && (cjkCount == 0 || latinCount >= cjkCount * 2)
+        }
+    }
 }

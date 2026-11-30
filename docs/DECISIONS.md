@@ -110,3 +110,45 @@
   2. 移除 `.fallbackToDestructiveMigration()`；
   3. 同步验证升级后已有记录与术语库完整保留。
 - **约束与影响**：任何未提供显式 `Migration` 的数据库版本递增都视为违反红线。
+
+---
+
+## ADR-010：极轻声前置预增益、PA 抗混响均衡与录音中自适应调参（2026-11-27）
+
+- **状态**：生效中
+- **背景**：实测中存在三类远场痛点：① 轻声汇报人（< -50 dBFS）直接进入 GTCRN 会被误判为底噪吞掉，且固定 `-54 dBFS` 静音门限导致 AGC 不工作；② 教室扩音器 PA 声音含 100–300 Hz 箱体轰鸣与峰值削波，强 GTCRN 干湿比会涂抹谐波；③ 快语速/口音汇报人长时间不停顿易触发 VAD 强制腰斩。
+- **决策**：
+  - `FarFieldDspPipeline` 升级为「HPF → 可选 PA 抗共振均衡 → 动态噪声底追踪 + GTCRN 前置预增益 → 自适应 AGC（最高 +40 dB）→ PA 软膝压缩 + tanh 限幅」；
+  - `AudioChunkPreprocessor` 在送入离线 ASR 前统一做段级 RMS 归一化与 120ms 前后静音留白，`SpeechChunkOverlapBuffer` 在 VAD 强制切分时保留 450ms 重叠并做边界词去重；
+  - 新增 `AcousticPreset.AUTO` 与 `LiveAcousticAutoTuner`，支持前几分钟自动校准及一键手动「调参」，需要变更 VAD 门限时在采集协程内安全 flush 并热重建 `SherpaSileroVadEngine`。
+- **约束与影响**：保持原始 WAV 落盘位于所有 DSP/均衡之前；VAD 热重建必须在采集线程内完成旧实例 `close()`，杜绝原生内存泄漏。
+
+---
+
+## ADR-011：内置 <1MB 基础模型、多语/单语 ASR 工厂与多镜像测速降级（2026-11-27）
+
+- **状态**：生效中
+- **背景**：Silero VAD（629 KB）与 GTCRN（524 KB）合计仅约 1.15 MB，却要求用户首次逐一下载；同时部分同学仅需纯中文、纯英文或粤语轻量模型，而单一镜像源在国内校园网偶发波动。
+- **决策**：
+  - 将 `silero_vad.onnx` 与 `gtcrn_simple.onnx` 内置至 `app/src/main/assets/models/`，`ModelManager` 初始化时幂等释放至 `files/models/`；
+  - 新增 `SherpaOfflineAsrFactory` 统一封装 `SenseVoice`、`Paraformer-ZH Small`、`Whisper-Tiny/Base.en` 与 `WenetSpeech-Yue`；`isCoreAsrReady()` 改为「VAD 就绪且至少安装任意一个 ASR 模型」；
+  - 新增 `MirrorLatencySelector` 在下载前并发发送轻量化 HTTP `HEAD`/1-byte `Range GET` 测速多组 HF 与 GitHub 加速镜像，按延迟从低到高排序并在失败时逐级降级。
+- **约束与影响**：不删除已有 `ModelType` 与 `AppSettingsRepository` 键名，老用户默认沿用 `sensevoice_small_int8` 且无损兼容。
+
+---
+
+## ADR-012：真机远场样本定量声学校准与 VAD 热重建时间轴叠加（2026-11-30）
+
+- **状态**：生效中
+- **背景**：实测真机远场课堂录音（`lecture_20261128_085154_778`，底噪 `-70 dBFS`、人声 p90 `-56.8 dBFS`）与诊断报告暴露出三类根因问题：
+  1. 实测 1.2–4 kHz 频段信噪比高达 `+13.4~13.8 dB`，但电平比 300–600 Hz 低 `19~23 dB`，且 0–160 Hz 充斥低频轰鸣（SNR 仅 `+2.7~7.6 dB`），导致前后鼻音与清辅音在 Mel 特征中被掩蔽；
+  2. 高增益 AGC（`+38 dB`）已在送入 VAD 前将语音抬至 `-18 dBFS`，此时停顿期底噪也被放大至 `-35 dBFS`，配合过低 VAD 门限（`0.16`）导致 >90% 语段触发 10s 强制腰斩；同时 GTCRN 前置预增益未做时间平滑；
+  3. 每次 `AUTO` 自动调参或手动切换预设触发 `SherpaSileroVadEngine` 热重建时，sherpa-onnx 内部采样计数器归零，导致历史记录中间语句时间戳跳回 `00:00` 起算。
+- **决策**：
+  - 远场高增益路径升级为「105 Hz HPF → 远场清晰度均衡（200 Hz `-2.0 dB` + 2.3 kHz `+3.8 dB`）→ 时间平滑 GTCRN 预增益 → 自适应 AGC + `-7.5 dB` 停顿平滑向下扩展器」，将语音/停顿对比度从 `16 dB` 提升至 `24 dB`；
+  - 校准 AGC 后 `SOFT_VOICE_ULTRA` VAD 门限至 `0.22`，并在 `LiveAcousticAutoTuner` 增加连续强制切分自恢复（`forcedSplitRate >= 0.45` 时收紧至 `0.30`），同时持久化 `highPassCutoffHz`；
+  - 引入纯 JVM `VadTimelineTracker`，在 `RecordingCoordinator` 每次 VAD 热重建前先 flush + rebase 旧段再推进 epoch 基准偏移，且仅当 VAD 参数实际变化时才重建 VAD；实时入库统一使用未拼接的原始分句时间戳；
+  - 升级 `SpeechFluencyCleaner` 覆盖真实单音节/桥接/句中重说，并在术语纠错后执行二次去重以消除同音误识别合并后的重叠词（如「军一军医」→「均一均一」→「均一」）。
+- **约束与影响**：任何新增的 VAD 热重建或 `reset()` 路径都必须通过 `VadTimelineTracker` 维护累计采样偏移，严禁直接将局部 `segment.start` 写入数据库。
+
+
