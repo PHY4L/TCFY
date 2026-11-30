@@ -72,6 +72,9 @@ interface GlossaryDao {
 
     @Delete
     suspend fun deleteEntry(entry: GlossaryEntryEntity)
+
+    @Query("DELETE FROM glossary_entries WHERE id IN (:entryIds)")
+    suspend fun deleteEntriesByIds(entryIds: List<Long>)
 }
 
 @Dao

@@ -8,9 +8,10 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.phy4l.tcfy.TcfyApplication
-import com.phy4l.tcfy.ai.GlossaryClassificationSuggestion
+import com.phy4l.tcfy.ai.ConfirmedBucketAction
 import com.phy4l.tcfy.ai.GlossaryPackClassifier
 import com.phy4l.tcfy.ai.GlossaryPackSummary
+import com.phy4l.tcfy.ai.GlossarySplitPlan
 import com.phy4l.tcfy.ai.RefinementProgress
 import com.phy4l.tcfy.asr.AsrLanguageMode
 import com.phy4l.tcfy.asr.MirrorProbeResult
@@ -415,6 +416,17 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateGlossaryPackInfo(pack: GlossaryPackEntity, newName: String, newDescription: String) {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.glossaryDao().updatePack(
+                pack.copy(name = cleanName, description = newDescription.trim())
+            )
+            postToast("已更新词库：$cleanName")
+        }
+    }
+
     fun deleteGlossaryPack(pack: GlossaryPackEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             db.glossaryDao().deletePack(pack)
@@ -422,17 +434,17 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun suggestGlossaryPackClassification(
+    fun suggestGlossarySplitClassification(
         pack: GlossaryPackEntity,
-        onResult: (GlossaryClassificationSuggestion) -> Unit
+        onResult: (GlossarySplitPlan) -> Unit
     ) {
         viewModelScope.launch {
-            val suggestion = withContext(Dispatchers.IO) {
+            val plan = withContext(Dispatchers.IO) {
                 val sourceTerms = db.glossaryDao().getEntriesByPack(pack.id).map { it.toDomain() }
                 val allPacks = db.glossaryDao().getAllPacksOnce().filter { it.id != pack.id }
                 val summaries = allPacks.map { other ->
                     val samples = db.glossaryDao().getEntriesByPack(other.id)
-                        .take(15)
+                        .take(20)
                         .map { it.canonicalTerm }
                     GlossaryPackSummary(
                         id = other.id,
@@ -441,7 +453,7 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
                         sampleTerms = samples
                     )
                 }
-                glossaryPackClassifier.suggestClassification(
+                glossaryPackClassifier.suggestSplitClassification(
                     sourcePackName = pack.name,
                     sourceDescription = pack.description,
                     sourceTerms = sourceTerms,
@@ -449,76 +461,221 @@ class TcfyViewModel(application: Application) : AndroidViewModel(application) {
                     llmConfig = settings.value.llmConfig
                 )
             }
-            onResult(suggestion)
+            onResult(plan)
         }
     }
 
-    fun mergeGlossaryPackIntoExisting(
+    fun applyGlossarySplitPlan(
         sourcePack: GlossaryPackEntity,
-        targetPackId: Long,
-        deleteSourceAfter: Boolean,
+        actions: List<ConfirmedBucketAction>,
+        deleteSourceIfEmpty: Boolean,
+        onDone: (sourceDeleted: Boolean) -> Unit = {}
+    ) {
+        if (actions.isEmpty()) return
+        viewModelScope.launch {
+            data class SplitOutcome(
+                val createdPacksCount: Int,
+                val existingPacksTouched: Int,
+                val insertedTermsCount: Int,
+                val mergedDuplicatesCount: Int,
+                val sourceDeleted: Boolean
+            )
+
+            val outcome = withContext(Dispatchers.IO) {
+                val dao = db.glossaryDao()
+                val existingOtherPacks = dao.getAllPacksOnce().filter { it.id != sourcePack.id }
+                val existingById = existingOtherPacks.associateBy { it.id }
+                val createdPackByName = mutableMapOf<String, Long>()
+                val touchedExistingIds = mutableSetOf<Long>()
+                val movedEntryIds = mutableSetOf<Long>()
+
+                var totalInserted = 0
+                var totalMergedDuplicates = 0
+
+                for (action in actions) {
+                    if (action.terms.isEmpty()) continue
+                    val targetPackId: Long? = if (action.targetExistingPackId != null) {
+                        val target = existingById[action.targetExistingPackId]
+                        if (target != null) {
+                            touchedExistingIds.add(target.id)
+                            target.id
+                        } else {
+                            null
+                        }
+                    } else {
+                        val cleanName = action.newPackName.trim()
+                        if (cleanName.isBlank()) {
+                            null
+                        } else {
+                            val key = cleanName.lowercase()
+                            val existingSameName = existingOtherPacks.firstOrNull {
+                                it.name.trim().equals(cleanName, ignoreCase = true)
+                            }
+                            when {
+                                createdPackByName.containsKey(key) -> createdPackByName[key]
+                                existingSameName != null -> {
+                                    touchedExistingIds.add(existingSameName.id)
+                                    existingSameName.id
+                                }
+                                else -> {
+                                    val newId = dao.insertPack(
+                                        GlossaryPackEntity(
+                                            name = cleanName,
+                                            description = action.newPackDescription.trim(),
+                                            isActive = true
+                                        )
+                                    )
+                                    createdPackByName[key] = newId
+                                    newId
+                                }
+                            }
+                        }
+                    }
+
+                    if (targetPackId == null || targetPackId == sourcePack.id) continue
+
+                    val targetExistingTerms = dao.getEntriesByPack(targetPackId).map { it.toDomain() }
+                    val mergePlan = GlossaryPackClassifier.planDeduplicatedMerge(targetExistingTerms, action.terms)
+
+                    mergePlan.updatedExistingTerms.forEach { term ->
+                        dao.insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+                    }
+                    if (mergePlan.newTermsToInsert.isNotEmpty()) {
+                        dao.insertEntries(
+                            mergePlan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
+                        )
+                    }
+
+                    totalInserted += mergePlan.newTermsToInsert.size
+                    totalMergedDuplicates += mergePlan.mergedDuplicateCount
+                    action.terms.forEach { t -> if (t.id > 0L) movedEntryIds.add(t.id) }
+                }
+
+                if (movedEntryIds.isNotEmpty()) {
+                    movedEntryIds.chunked(500).forEach { chunk ->
+                        dao.deleteEntriesByIds(chunk)
+                    }
+                }
+
+                var sourceDeleted = false
+                if (deleteSourceIfEmpty && dao.getEntriesByPack(sourcePack.id).isEmpty()) {
+                    dao.deletePack(sourcePack)
+                    sourceDeleted = true
+                }
+
+                SplitOutcome(
+                    createdPacksCount = createdPackByName.size,
+                    existingPacksTouched = touchedExistingIds.size,
+                    insertedTermsCount = totalInserted,
+                    mergedDuplicatesCount = totalMergedDuplicates,
+                    sourceDeleted = sourceDeleted
+                )
+            }
+
+            val summary = buildString {
+                append("智能归类完成：")
+                if (outcome.createdPacksCount > 0) append("新建 ${outcome.createdPacksCount} 个词库，")
+                if (outcome.existingPacksTouched > 0) append("并入 ${outcome.existingPacksTouched} 个已有词库，")
+                append("新增 ${outcome.insertedTermsCount} 词")
+                if (outcome.mergedDuplicatesCount > 0) append("，合并重复 ${outcome.mergedDuplicatesCount} 词")
+            }
+            postToast(summary)
+            onDone(outcome.sourceDeleted)
+        }
+    }
+
+    fun moveGlossaryEntries(
+        sourcePack: GlossaryPackEntity,
+        entryIds: Set<Long>,
+        targetExistingPackId: Long?,
+        newPackName: String = "",
+        newPackDescription: String = "",
         onDone: () -> Unit = {}
     ) {
+        if (entryIds.isEmpty()) return
         viewModelScope.launch {
-            val (targetName, insertedCount, updatedCount) = withContext(Dispatchers.IO) {
-                val targetPack = db.glossaryDao().getAllPacksOnce().firstOrNull { it.id == targetPackId }
-                    ?: return@withContext Triple("", 0, 0)
-                val existingTerms = db.glossaryDao().getEntriesByPack(targetPackId).map { it.toDomain() }
-                val incomingTerms = db.glossaryDao().getEntriesByPack(sourcePack.id).map { it.toDomain() }
-                val plan = GlossaryPackClassifier.planDeduplicatedMerge(existingTerms, incomingTerms)
+            data class MoveOutcome(
+                val targetName: String,
+                val insertedCount: Int,
+                val mergedDuplicatesCount: Int
+            )
 
-                plan.updatedExistingTerms.forEach { term ->
-                    db.glossaryDao().insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+            val outcome = withContext(Dispatchers.IO) {
+                val dao = db.glossaryDao()
+                val sourceEntries = dao.getEntriesByPack(sourcePack.id).filter { it.id in entryIds }
+                if (sourceEntries.isEmpty()) return@withContext null
+
+                val otherPacks = dao.getAllPacksOnce().filter { it.id != sourcePack.id }
+                val (targetPackId, targetPackName) = if (targetExistingPackId != null) {
+                    val found = otherPacks.firstOrNull { it.id == targetExistingPackId }
+                        ?: return@withContext null
+                    found.id to found.name
+                } else {
+                    val cleanName = newPackName.trim()
+                    if (cleanName.isBlank()) return@withContext null
+                    val existingSame = otherPacks.firstOrNull { it.name.trim().equals(cleanName, ignoreCase = true) }
+                    if (existingSame != null) {
+                        existingSame.id to existingSame.name
+                    } else {
+                        val newId = dao.insertPack(
+                            GlossaryPackEntity(
+                                name = cleanName,
+                                description = newPackDescription.trim(),
+                                isActive = true
+                            )
+                        )
+                        newId to cleanName
+                    }
                 }
-                if (plan.newTermsToInsert.isNotEmpty()) {
-                    db.glossaryDao().insertEntries(
-                        plan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
+
+                val existingTargetTerms = dao.getEntriesByPack(targetPackId).map { it.toDomain() }
+                val movingTerms = sourceEntries.map { it.toDomain() }
+                val mergePlan = GlossaryPackClassifier.planDeduplicatedMerge(existingTargetTerms, movingTerms)
+
+                mergePlan.updatedExistingTerms.forEach { term ->
+                    dao.insertEntry(GlossaryEntryEntity.fromDomain(targetPackId, term))
+                }
+                if (mergePlan.newTermsToInsert.isNotEmpty()) {
+                    dao.insertEntries(
+                        mergePlan.newTermsToInsert.map { GlossaryEntryEntity.fromDomain(targetPackId, it) }
                     )
                 }
-                if (deleteSourceAfter) {
-                    db.glossaryDao().deletePack(sourcePack)
+
+                sourceEntries.map { it.id }.chunked(500).forEach { chunk ->
+                    dao.deleteEntriesByIds(chunk)
                 }
-                Triple(targetPack.name, plan.newTermsToInsert.size, plan.updatedExistingTerms.size)
+
+                MoveOutcome(
+                    targetName = targetPackName,
+                    insertedCount = mergePlan.newTermsToInsert.size,
+                    mergedDuplicatesCount = mergePlan.mergedDuplicateCount
+                )
             }
-            if (targetName.isNotEmpty()) {
-                postToast("已归类至「$targetName」：新增 $insertedCount 词，补充别名 $updatedCount 词")
+
+            if (outcome != null) {
+                val msg = buildString {
+                    append("已移动至「${outcome.targetName}」：新增 ${outcome.insertedCount} 词")
+                    if (outcome.mergedDuplicatesCount > 0) {
+                        append("，合并重复 ${outcome.mergedDuplicatesCount} 词")
+                    }
+                }
+                postToast(msg)
                 onDone()
             } else {
-                postToast("目标术语库不存在")
+                postToast("未找到可移动的词条或目标词库")
             }
         }
     }
 
-    fun saveGlossaryPackAsNew(
-        sourcePack: GlossaryPackEntity,
-        newName: String,
-        newDescription: String,
-        deleteSourceAfter: Boolean,
-        onDone: () -> Unit = {}
-    ) {
-        val cleanName = newName.trim()
-        if (cleanName.isBlank()) return
+    fun deleteGlossaryEntries(entryIds: Set<Long>, onDone: () -> Unit = {}) {
+        if (entryIds.isEmpty()) return
         viewModelScope.launch {
-            val count = withContext(Dispatchers.IO) {
-                val sourceTerms = db.glossaryDao().getEntriesByPack(sourcePack.id).map { it.toDomain() }
-                val newPackId = db.glossaryDao().insertPack(
-                    GlossaryPackEntity(
-                        name = cleanName,
-                        description = newDescription.trim(),
-                        isActive = true
-                    )
-                )
-                if (sourceTerms.isNotEmpty()) {
-                    db.glossaryDao().insertEntries(
-                        sourceTerms.map { GlossaryEntryEntity.fromDomain(newPackId, it.copy(id = 0L)) }
-                    )
+            withContext(Dispatchers.IO) {
+                entryIds.toList().chunked(500).forEach { chunk ->
+                    db.glossaryDao().deleteEntriesByIds(chunk)
                 }
-                if (deleteSourceAfter) {
-                    db.glossaryDao().deletePack(sourcePack)
-                }
-                sourceTerms.size
             }
-            postToast("已另存为新术语库「$cleanName」（$count 词）")
+            postToast("已删除 ${entryIds.size} 条术语")
             onDone()
         }
     }
